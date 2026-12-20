@@ -1148,7 +1148,9 @@ async function getLocalComponents(params) {
       allComponents.push({
         id: component.id,
         name: component.name,
-        key: "key" in component ? component.key : null
+        key: "key" in component ? component.key : null,
+        componentSetId: component.parent && component.parent.type === "COMPONENT_SET" ? component.parent.id : null,
+        componentSetName: component.parent && component.parent.type === "COMPONENT_SET" ? component.parent.name : null
       });
     }
     var progress = Math.round((i + 1) / totalPages * 100);
@@ -1190,10 +1192,13 @@ async function createComponentInstance(params) {
       if (!node) {
         throw new Error(`Component node not found with id: ${componentId}`);
       }
-      if (node.type !== "COMPONENT") {
-        throw new Error(`Node ${componentId} is not a COMPONENT (got type: ${node.type}). Use get_local_components to find valid component IDs.`);
+      if (node.type === "COMPONENT_SET") {
+        component = node.defaultVariant;
+      } else if (node.type === "COMPONENT") {
+        component = node;
+      } else {
+        throw new Error(`Node ${componentId} is not a COMPONENT or COMPONENT_SET (got type: ${node.type}). Use get_local_components to find valid component IDs.`);
       }
-      component = node;
     } else {
       component = await figma.importComponentByKeyAsync(componentKey);
     }
@@ -1210,6 +1215,9 @@ async function createComponentInstance(params) {
     } else {
       figma.currentPage.appendChild(instance);
     }
+    if (params.properties) {
+      instance.setProperties(resolveInstanceProperties(instance, params.properties));
+    }
     const mainComponent = await instance.getMainComponentAsync();
     return {
       id: instance.id,
@@ -1218,7 +1226,9 @@ async function createComponentInstance(params) {
       y: instance.y,
       width: instance.width,
       height: instance.height,
-      mainComponentId: mainComponent ? mainComponent.id : void 0
+      mainComponentId: mainComponent ? mainComponent.id : void 0,
+      mainComponentName: mainComponent ? mainComponent.name : void 0,
+      componentProperties: instance.componentProperties
     };
   } catch (error) {
     throw new Error(`Error creating component instance: ${error.message}`);
@@ -2727,6 +2737,19 @@ async function setInstanceOverrides(targetInstances, sourceResult) {
           });
         }
         let appliedCount = 0;
+        const sourceProperties = {};
+        for (const key in sourceInstance.componentProperties) {
+          const property = sourceInstance.componentProperties[key];
+          if (property.type !== "VARIANT") sourceProperties[key] = property.value;
+        }
+        if (Object.keys(sourceProperties).length > 0) {
+          try {
+            targetInstance.setProperties(sourceProperties);
+            appliedCount++;
+          } catch (error) {
+            console.error(`Error copying component properties to "${targetInstance.name}":`, error);
+          }
+        }
         for (const override of overrides) {
           if (!override.id || !override.overriddenFields || override.overriddenFields.length === 0) {
             continue;
@@ -3377,6 +3400,7 @@ const EXTENDED_COMMAND_HANDLERS = {
   delete_component_property: deleteComponentProperty,
   set_component_property_references: setComponentPropertyReferences,
   set_instance_properties: setInstanceProperties,
+  get_component_info: getComponentInfo,
   swap_instance_component: swapInstanceComponent,
   detach_instance: detachInstance,
   get_local_variables: getLocalVariables,
@@ -3732,23 +3756,56 @@ async function editComponentProperty(params) {
   const newValues = {};
   if (params.newName !== void 0) newValues.name = params.newName;
   if (params.defaultValue !== void 0) newValues.defaultValue = params.defaultValue;
-  const propertyKey = node.editComponentProperty(params.propertyName, newValues);
+  const propertyKey = node.editComponentProperty(resolvePropertyKey(node.componentPropertyDefinitions, params.propertyName), newValues);
   return { componentId: node.id, propertyKey, definitions: node.componentPropertyDefinitions };
 }
 async function deleteComponentProperty(params) {
   const node = await getComponentOrSetOrThrow(params.componentId);
-  node.deleteComponentProperty(params.propertyName);
+  node.deleteComponentProperty(resolvePropertyKey(node.componentPropertyDefinitions, params.propertyName));
   return { componentId: node.id, definitions: node.componentPropertyDefinitions };
 }
 async function setComponentPropertyReferences(params) {
   const node = await getNodeOrThrow(params.nodeId);
-  node.componentPropertyReferences = __spreadValues(__spreadValues({}, node.componentPropertyReferences || {}), params.references);
+  const owner = findOwningComponentDefinitions(node);
+  const references = {};
+  for (const [field, nameOrKey] of Object.entries(params.references || {})) {
+    references[field] = owner ? resolvePropertyKey(owner.componentPropertyDefinitions, nameOrKey) : nameOrKey;
+  }
+  node.componentPropertyReferences = __spreadValues(__spreadValues({}, node.componentPropertyReferences || {}), references);
   return { id: node.id, name: node.name, references: node.componentPropertyReferences };
 }
 async function setInstanceProperties(params) {
   const instance = await getInstanceOrThrow(params.instanceId);
-  instance.setProperties(params.properties || {});
-  return { id: instance.id, name: instance.name, componentProperties: instance.componentProperties };
+  instance.setProperties(resolveInstanceProperties(instance, params.properties || {}));
+  const mainComponent = await instance.getMainComponentAsync();
+  return {
+    id: instance.id,
+    name: instance.name,
+    mainComponentName: mainComponent ? mainComponent.name : void 0,
+    componentProperties: instance.componentProperties
+  };
+}
+async function getComponentInfo(params) {
+  const node = await getNodeOrThrow(params.nodeId);
+  if (node.type === "INSTANCE") return await describeInstance(node);
+  if (node.type !== "COMPONENT" && node.type !== "COMPONENT_SET") {
+    throw new Error(`Node ${node.id} is a ${node.type}, not a COMPONENT, COMPONENT_SET or INSTANCE`);
+  }
+  const set = node.type === "COMPONENT" && node.parent && node.parent.type === "COMPONENT_SET" ? node.parent : null;
+  const definitionsOwner = set || node;
+  return {
+    id: node.id,
+    type: node.type,
+    name: node.name,
+    key: node.key,
+    description: node.description,
+    componentSetId: set ? set.id : void 0,
+    properties: describePropertyDefinitions(definitionsOwner.componentPropertyDefinitions),
+    variants: node.type === "COMPONENT_SET" ? node.children.map((variant) => ({ id: variant.id, name: variant.name, variantProperties: variant.variantProperties })) : void 0,
+    defaultVariantId: node.type === "COMPONENT_SET" ? node.defaultVariant.id : void 0,
+    variantProperties: node.type === "COMPONENT" ? node.variantProperties : void 0,
+    propertyLinks: describePropertyLinks(node.type === "COMPONENT_SET" ? node.defaultVariant : node)
+  };
 }
 async function swapInstanceComponent(params) {
   const instance = await getInstanceOrThrow(params.instanceId);
@@ -3950,6 +4007,58 @@ async function getInstanceOrThrow(instanceId) {
   const node = await getNodeOrThrow(instanceId);
   if (node.type !== "INSTANCE") throw new Error(`Node ${node.id} is a ${node.type}, not an INSTANCE`);
   return node;
+}
+async function describeInstance(instance) {
+  const mainComponent = await instance.getMainComponentAsync();
+  const set = mainComponent && mainComponent.parent && mainComponent.parent.type === "COMPONENT_SET" ? mainComponent.parent : null;
+  return {
+    id: instance.id,
+    type: instance.type,
+    name: instance.name,
+    mainComponentId: mainComponent ? mainComponent.id : void 0,
+    mainComponentName: mainComponent ? mainComponent.name : void 0,
+    componentSetId: set ? set.id : void 0,
+    componentProperties: instance.componentProperties,
+    nestedInstances: instance.findAllWithCriteria({ types: ["INSTANCE"] }).map((nested) => ({ id: nested.id, name: nested.name, isExposed: nested.isExposedInstance === true }))
+  };
+}
+function describePropertyDefinitions(definitions) {
+  return Object.entries(definitions).map(([key, definition]) => ({
+    key,
+    name: key.split("#")[0],
+    type: definition.type,
+    defaultValue: definition.defaultValue,
+    variantOptions: definition.variantOptions
+  }));
+}
+function describePropertyLinks(component) {
+  const links = [];
+  const layers = component.findAll((layer) => layer.componentPropertyReferences);
+  for (const layer of layers) {
+    for (const [field, key] of Object.entries(layer.componentPropertyReferences)) {
+      links.push({ layerId: layer.id, layerName: layer.name, field, propertyKey: key });
+    }
+  }
+  return links;
+}
+function findOwningComponentDefinitions(node) {
+  let current = node.parent;
+  while (current && current.type !== "COMPONENT" && current.type !== "PAGE") current = current.parent;
+  if (!current || current.type !== "COMPONENT") return null;
+  return current.parent && current.parent.type === "COMPONENT_SET" ? current.parent : current;
+}
+function resolvePropertyKey(definitions, nameOrKey) {
+  if (Object.prototype.hasOwnProperty.call(definitions, nameOrKey)) return nameOrKey;
+  const matches = Object.keys(definitions).filter((key) => key.split("#")[0] === nameOrKey);
+  if (matches.length > 1) throw new Error(`Property name "${nameOrKey}" is ambiguous: ${matches.join(", ")}`);
+  return matches.length === 1 ? matches[0] : nameOrKey;
+}
+function resolveInstanceProperties(instance, properties) {
+  const resolved = {};
+  for (const [nameOrKey, value] of Object.entries(properties)) {
+    resolved[resolvePropertyKey(instance.componentProperties, nameOrKey)] = value;
+  }
+  return resolved;
 }
 async function getComponentOrSetOrThrow(componentId) {
   const node = await getNodeOrThrow(componentId);

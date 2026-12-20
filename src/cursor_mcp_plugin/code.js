@@ -1406,6 +1406,8 @@ async function getLocalComponents(params) {
         id: component.id,
         name: component.name,
         key: "key" in component ? component.key : null,
+        componentSetId: component.parent && component.parent.type === "COMPONENT_SET" ? component.parent.id : null,
+        componentSetName: component.parent && component.parent.type === "COMPONENT_SET" ? component.parent.name : null,
       });
     }
 
@@ -1474,10 +1476,14 @@ async function createComponentInstance(params) {
       if (!node) {
         throw new Error(`Component node not found with id: ${componentId}`);
       }
-      if (node.type !== "COMPONENT") {
-        throw new Error(`Node ${componentId} is not a COMPONENT (got type: ${node.type}). Use get_local_components to find valid component IDs.`);
+      if (node.type === "COMPONENT_SET") {
+        // A set has no instance of its own; start from its default variant and let properties pick the variant.
+        component = node.defaultVariant;
+      } else if (node.type === "COMPONENT") {
+        component = node;
+      } else {
+        throw new Error(`Node ${componentId} is not a COMPONENT or COMPONENT_SET (got type: ${node.type}). Use get_local_components to find valid component IDs.`);
       }
-      component = node;
     } else {
       // Published library component: import by key
       component = await figma.importComponentByKeyAsync(componentKey);
@@ -1498,6 +1504,10 @@ async function createComponentInstance(params) {
       figma.currentPage.appendChild(instance);
     }
 
+    if (params.properties) {
+      instance.setProperties(resolveInstanceProperties(instance, params.properties));
+    }
+
     const mainComponent = await instance.getMainComponentAsync();
 
     return {
@@ -1508,6 +1518,8 @@ async function createComponentInstance(params) {
       width: instance.width,
       height: instance.height,
       mainComponentId: mainComponent ? mainComponent.id : undefined,
+      mainComponentName: mainComponent ? mainComponent.name : undefined,
+      componentProperties: instance.componentProperties,
     };
   } catch (error) {
     throw new Error(`Error creating component instance: ${error.message}`);
@@ -3472,6 +3484,21 @@ async function setInstanceOverrides(targetInstances, sourceResult) {
 
         // Prepare overrides by replacing node IDs
         let appliedCount = 0;
+
+        // Property values (text, booleans, instance swaps) do not always show up as node overrides; copy them directly.
+        const sourceProperties = {};
+        for (const key in sourceInstance.componentProperties) {
+          const property = sourceInstance.componentProperties[key];
+          if (property.type !== "VARIANT") sourceProperties[key] = property.value;
+        }
+        if (Object.keys(sourceProperties).length > 0) {
+          try {
+            targetInstance.setProperties(sourceProperties);
+            appliedCount++;
+          } catch (error) {
+            console.error(`Error copying component properties to "${targetInstance.name}":`, error);
+          }
+        }
 
         // Apply each override
         for (const override of overrides) {

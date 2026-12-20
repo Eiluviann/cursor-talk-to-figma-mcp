@@ -395,7 +395,7 @@ var EXTENDED_TOOL_DEFINITIONS = [
     description: "Rename a component property or change its default value",
     parameters: {
       componentId: nodeIdSchema,
-      propertyName: import_zod.z.string().describe('The property key, e.g. "Label#12:0"'),
+      propertyName: import_zod.z.string().describe('Property name ("Label") or full key ("Label#12:0")'),
       newName: import_zod.z.string().optional(),
       defaultValue: componentPropertyValueSchema.optional()
     }
@@ -414,16 +414,21 @@ var EXTENDED_TOOL_DEFINITIONS = [
         characters: import_zod.z.string(),
         visible: import_zod.z.string(),
         mainComponent: import_zod.z.string()
-      }).partial().describe("Values are property keys from add_component_property")
+      }).partial().describe("Values are property names or keys from add_component_property")
     }
   },
   {
     name: "set_instance_properties",
-    description: "Set component properties on an instance: variants by property name, others by property key",
+    description: 'Set variants and component properties on an instance, nested instances included. Keys are property names ("Label") or full keys ("Label#1:4"); INSTANCE_SWAP values are component IDs',
     parameters: {
       instanceId: nodeIdSchema,
       properties: import_zod.z.record(componentPropertyValueSchema)
     }
+  },
+  {
+    name: "get_component_info",
+    description: "Describe a component, component set or instance: its properties (key, name, type, default, variant options), variants, which layers each property drives, and for instances the current values and nested instances",
+    parameters: { nodeId: nodeIdSchema }
   },
   {
     name: "swap_instance_component",
@@ -1537,22 +1542,24 @@ ${failedResults.map(
 );
 server.tool(
   "create_component_instance",
-  "Create an instance of a component in Figma. For LOCAL components (from get_local_components), use componentId with the id field. For published LIBRARY components, use componentKey with the publishedKey field.",
+  "Create an instance of a component in Figma. For LOCAL components (from get_local_components), use componentId with the id field; a component set ID starts from its default variant. For published LIBRARY components, use componentKey with the publishedKey field. Optional properties set variants and component properties at creation.",
   {
-    componentId: import_zod2.z.string().optional().describe("ID of a local component (use the id field from get_local_components result). Use this for unpublished/local components."),
+    componentId: import_zod2.z.string().optional().describe("ID of a local component or component set (use the id or componentSetId field from get_local_components result). Use this for unpublished/local components."),
     componentKey: import_zod2.z.string().optional().describe("Key of a published library component to instantiate (use the publishedKey field from get_local_components result). Only works for published components."),
     x: import_zod2.z.number().describe("X position"),
     y: import_zod2.z.number().describe("Y position"),
-    parentId: import_zod2.z.string().optional().describe("Optional parent node ID to place the instance into")
+    parentId: import_zod2.z.string().optional().describe("Optional parent node ID to place the instance into"),
+    properties: import_zod2.z.record(import_zod2.z.union([import_zod2.z.string(), import_zod2.z.boolean()])).optional().describe('Variant and component properties by name, e.g. { "State": "Hover", "Label": "Buy now", "Show icon": false }; INSTANCE_SWAP values are component IDs')
   },
-  async ({ componentId, componentKey, x, y, parentId }) => {
+  async ({ componentId, componentKey, x, y, parentId, properties }) => {
     try {
       const result = await sendCommandToFigma("create_component_instance", {
         componentId,
         componentKey,
         x,
         y,
-        parentId
+        parentId,
+        properties
       });
       const typedResult = result;
       return {

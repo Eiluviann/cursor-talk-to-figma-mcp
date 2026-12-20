@@ -1199,15 +1199,16 @@ server.tool(
 // Create Component Instance Tool
 server.tool(
   "create_component_instance",
-  "Create an instance of a component in Figma. For LOCAL components (from get_local_components), use componentId with the id field. For published LIBRARY components, use componentKey with the publishedKey field.",
+  "Create an instance of a component in Figma. For LOCAL components (from get_local_components), use componentId with the id field; a component set ID starts from its default variant. For published LIBRARY components, use componentKey with the publishedKey field. Optional properties set variants and component properties at creation.",
   {
-    componentId: z.string().optional().describe("ID of a local component (use the id field from get_local_components result). Use this for unpublished/local components."),
+    componentId: z.string().optional().describe("ID of a local component or component set (use the id or componentSetId field from get_local_components result). Use this for unpublished/local components."),
     componentKey: z.string().optional().describe("Key of a published library component to instantiate (use the publishedKey field from get_local_components result). Only works for published components."),
     x: z.number().describe("X position"),
     y: z.number().describe("Y position"),
     parentId: z.string().optional().describe("Optional parent node ID to place the instance into"),
+    properties: z.record(z.union([z.string(), z.boolean()])).optional().describe('Variant and component properties by name, e.g. { "State": "Hover", "Label": "Buy now", "Show icon": false }; INSTANCE_SWAP values are component IDs'),
   },
-  async ({ componentId, componentKey, x, y, parentId }: any) => {
+  async ({ componentId, componentKey, x, y, parentId, properties }: any) => {
     try {
       const result = await sendCommandToFigma("create_component_instance", {
         componentId,
@@ -1215,6 +1216,7 @@ server.tool(
         x,
         y,
         parentId,
+        properties,
       });
       const typedResult = result as any;
       return {

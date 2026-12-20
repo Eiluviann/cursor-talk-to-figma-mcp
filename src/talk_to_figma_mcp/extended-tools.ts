@@ -415,7 +415,7 @@ const EXTENDED_TOOL_DEFINITIONS = [
 		description: 'Rename a component property or change its default value',
 		parameters: {
 			componentId: nodeIdSchema,
-			propertyName: z.string().describe('The property key, e.g. "Label#12:0"'),
+			propertyName: z.string().describe('Property name ("Label") or full key ("Label#12:0")'),
 			newName: z.string().optional(),
 			defaultValue: componentPropertyValueSchema.optional(),
 		},
@@ -437,16 +437,22 @@ const EXTENDED_TOOL_DEFINITIONS = [
 					mainComponent: z.string(),
 				})
 				.partial()
-				.describe('Values are property keys from add_component_property'),
+				.describe('Values are property names or keys from add_component_property'),
 		},
 	},
 	{
 		name: 'set_instance_properties',
-		description: 'Set component properties on an instance: variants by property name, others by property key',
+		description: 'Set variants and component properties on an instance, nested instances included. Keys are property names ("Label") or full keys ("Label#1:4"); INSTANCE_SWAP values are component IDs',
 		parameters: {
 			instanceId: nodeIdSchema,
 			properties: z.record(componentPropertyValueSchema),
 		},
+	},
+	{
+		name: 'get_component_info',
+		description:
+			'Describe a component, component set or instance: its properties (key, name, type, default, variant options), variants, which layers each property drives, and for instances the current values and nested instances',
+		parameters: { nodeId: nodeIdSchema },
 	},
 	{
 		name: 'swap_instance_component',
