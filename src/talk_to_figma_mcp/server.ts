@@ -6,6 +6,7 @@ import { z } from "zod";
 import WebSocket from "ws";
 import { v4 as uuidv4 } from "uuid";
 import { readFile } from "fs/promises";
+import { registerExtendedTools, type ExtendedFigmaCommand } from "./extended-tools.js";
 
 // Define TypeScript interfaces for Figma responses
 interface FigmaResponse {
@@ -2657,7 +2658,8 @@ type FigmaCommand =
   | "set_image_fill"
   | "rename_node"
   | "create_section"
-  | "set_parent";
+  | "set_parent"
+  | ExtendedFigmaCommand;
 
 type CommandParams = {
   get_document_info: Record<string, never>;
@@ -2938,7 +2940,8 @@ function connectToFigma(port: number = 3055) {
       if (
         myResponse.id &&
         pendingRequests.has(myResponse.id) &&
-        myResponse.result
+        // A falsy result such as null or 0 is still an answer; checking truthiness left it to time out.
+        ("result" in myResponse || "error" in myResponse)
       ) {
         const request = pendingRequests.get(myResponse.id)!;
         clearTimeout(request.timeout);
@@ -2947,9 +2950,7 @@ function connectToFigma(port: number = 3055) {
           logger.error(`Error from Figma: ${myResponse.error}`);
           request.reject(new Error(myResponse.error));
         } else {
-          if (myResponse.result) {
-            request.resolve(myResponse.result);
-          }
+          request.resolve(myResponse.result);
         }
 
         pendingRequests.delete(myResponse.id);
@@ -3333,6 +3334,8 @@ server.tool(
     }
   }
 );
+
+registerExtendedTools(server, sendCommandToFigma);
 
 // Start the server
 async function main() {

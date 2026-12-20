@@ -1,8 +1,8 @@
 {
-  "name": "Cursor MCP Plugin",
+  "name": "Talk To Figma MCP (Extended)",
   "id": "1485687494525374295",
   "api": "1.0.0",
-  "main": "code.js",
+  "main": "build/code.js",
   "ui": "ui.html",
   "editorType": [
     "figma",

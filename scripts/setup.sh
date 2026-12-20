@@ -1,17 +1,19 @@
 #!/bin/bash
 
-MCP_CONFIG='{
-  "mcpServers": {
-    "TalkToFigma": {
-      "command": "bunx",
-      "args": [
-        "cursor-talk-to-figma-mcp@latest"
+bun install
+bun run build
+
+# The extended tools exist only in this fork, so point clients at the local build, not the npm package.
+MCP_CONFIG="{
+  \"mcpServers\": {
+    \"TalkToFigma\": {
+      \"command\": \"node\",
+      \"args\": [
+        \"$(pwd)/dist/server.js\"
       ]
     }
   }
-}'
-
-bun install
+}"
 
 # Cursor: write .cursor/mcp.json
 mkdir -p .cursor

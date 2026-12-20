@@ -75,7 +75,7 @@ bun socket
 
 1. In Figma, go to Plugins > Development > New Plugin
 2. Choose "Link existing plugin"
-3. Select the `src/cursor_mcp_plugin/manifest.json` file
+3. Select the `src/cursor_mcp_plugin/manifest.json` file. The plugin runs `build/code.js`; after editing `code.js` or `extended-commands.js`, run `bun run build:plugin` and rerun the plugin
 4. The plugin should now be available in your Figma development plugins
 
 ## Windows + WSL Guide
@@ -86,17 +86,10 @@ bun socket
 powershell -c "irm bun.sh/install.ps1|iex"
 ```
 
-2. Uncomment the hostname `0.0.0.0` in `src/socket.ts`
-
-```typescript
-// uncomment this to allow connections in windows wsl
-hostname: "0.0.0.0",
-```
-
-3. Start the websocket
+2. Start the relay with `RELAY_HOSTNAME=0.0.0.0` (it binds to 127.0.0.1 by default)
 
 ```bash
-bun socket
+RELAY_HOSTNAME=0.0.0.0 bun socket
 ```
 
 ## Usage

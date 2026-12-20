@@ -100,7 +100,8 @@ figma.ui.onmessage = async (msg) => {
         figma.ui.postMessage({
           type: "command-error",
           id: msg.id,
-          error: error.message || "Error executing command",
+          // execute_plugin_code can throw anything, including null.
+          error: (error && error.message) || String(error) || "Error executing command",
         });
       }
       break;
@@ -263,6 +264,9 @@ async function handleCommand(command, params) {
     case "set_parent":
       return await setParent(params);
     default:
+      if (Object.prototype.hasOwnProperty.call(EXTENDED_COMMAND_HANDLERS, command)) {
+        return await EXTENDED_COMMAND_HANDLERS[command](params || {});
+      }
       throw new Error(`Unknown command: ${command}`);
   }
 }
