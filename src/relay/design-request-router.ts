@@ -163,7 +163,7 @@ export class DesignRequestRouter<Socket extends RelaySocket> {
 		}
 		this.#track({ request, sessionId: session.identity.id });
 		session.socket.send(JSON.stringify({ type: 'design_request', request }));
-		this.reportState(request, 'delivered', `Sent to ${session.identity.label}; it sees the request at its next tool call or prompt`);
+		this.reportState(request, 'delivered', `Sent to ${session.identity.label}`);
 	}
 
 	#runInBackground(request: DesignRequest, forkSessionId: string | undefined): void {

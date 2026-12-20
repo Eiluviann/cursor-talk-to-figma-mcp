@@ -1,13 +1,15 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
-import { isRecord, parseDesignRequest, type DesignRequest, type SessionReplyState } from '../design-requests/protocol.js';
+import { isRecord, parseDesignRequest, type DesignRequest, type Result, type SessionReplyState } from '../design-requests/protocol.js';
 
 export type DesignRequestServiceDependencies = {
 	/** Sends one message to the relay; false when the relay is not connected. */
 	readonly sendToRelay: (message: Record<string, unknown>) => boolean;
 	readonly getCurrentChannel: () => string | null;
 	readonly log: (message: string) => void;
+	/** Starts a turn in the session, even an idle one; undefined when the session has no inbox. */
+	readonly wakeSession: ((text: string) => Promise<Result<void>>) | undefined;
 };
 
 /** Claude Code reads this notification method from servers loaded as a channel. */
@@ -51,6 +53,7 @@ export class DesignRequestService {
 		if (this.#pendingById.has(request.requestId) || this.#openById.has(request.requestId)) return false;
 		this.#pendingById.set(request.requestId, request);
 		void this.#notifyChannel(request);
+		void this.#wakeSession(request);
 		return true;
 	}
 
@@ -106,6 +109,16 @@ export class DesignRequestService {
 
 	#sendReply(requestId: string, state: SessionReplyState, message: string): boolean {
 		return this.#dependencies.sendToRelay({ type: 'design_request_reply', requestId, state, message });
+	}
+
+	async #wakeSession(request: DesignRequest): Promise<void> {
+		const { wakeSession, log } = this.#dependencies;
+		if (wakeSession === undefined) return;
+		// A pointer, not the prompt: the designer's text and node names reach Claude through get_design_requests, labelled as such.
+		const result = await wakeSession(
+			`Talk to Figma: design request ${request.requestId} from the Figma plugin panel is waiting for this session. Call get_design_requests, do the work, and answer with reply_design_request.`,
+		);
+		if (result.ok === false) log(`Could not wake the session: ${result.error.message}`);
 	}
 
 	async #notifyChannel(request: DesignRequest): Promise<void> {

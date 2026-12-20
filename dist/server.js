@@ -1009,6 +1009,7 @@ import { z as z4 } from "zod";
 var MAX_REQUEST_TEXT_LENGTH = 8e3;
 var MAX_REQUEST_NODES = 100;
 var MAX_ID_LENGTH = 200;
+var MAX_CHANNEL_LENGTH = MAX_ID_LENGTH;
 var SESSION_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 var MAX_NAME_LENGTH = 500;
 function parseDesignRequest(value) {
@@ -1087,6 +1088,7 @@ var DesignRequestService = class {
     if (this.#pendingById.has(request.requestId) || this.#openById.has(request.requestId)) return false;
     this.#pendingById.set(request.requestId, request);
     void this.#notifyChannel(request);
+    void this.#wakeSession(request);
     return true;
   }
   /** The line appended to tool results while requests wait, or undefined when none do. */
@@ -1137,6 +1139,14 @@ var DesignRequestService = class {
   }
   #sendReply(requestId, state, message) {
     return this.#dependencies.sendToRelay({ type: "design_request_reply", requestId, state, message });
+  }
+  async #wakeSession(request) {
+    const { wakeSession, log } = this.#dependencies;
+    if (wakeSession === void 0) return;
+    const result = await wakeSession(
+      `Talk to Figma: design request ${request.requestId} from the Figma plugin panel is waiting for this session. Call get_design_requests, do the work, and answer with reply_design_request.`
+    );
+    if (result.ok === false) log(`Could not wake the session: ${result.error.message}`);
   }
   async #notifyChannel(request) {
     try {
@@ -1225,6 +1235,69 @@ function nonEmpty(value) {
   return trimmed ? trimmed : void 0;
 }
 
+// src/talk_to_figma_mcp/session-inbox.ts
+import { createConnection } from "node:net";
+var INBOX_TIMEOUT_MS = 5e3;
+function resolveSessionInboxAddress(env) {
+  const socketPath = env.CLAUDE_CODE_MESSAGING_SOCKET?.trim();
+  if (socketPath === void 0 || socketPath === "") return void 0;
+  const token = env.CLAUDE_CODE_MESSAGING_TOKEN?.trim();
+  return { socketPath, token: token === "" ? void 0 : token };
+}
+function postToSessionInbox(address, text) {
+  if (text.trim() === "") throw new Error("text is required");
+  const lines = [
+    ...address.token === void 0 ? [] : [{ type: "auth", token: address.token }],
+    { type: "user", message: { role: "user", content: text } }
+  ];
+  const payload = lines.map((line) => `${JSON.stringify(line)}
+`).join("");
+  return new Promise((resolve) => {
+    const socket = createConnection(address.socketPath);
+    const finish = (result) => {
+      socket.destroy();
+      resolve(result);
+    };
+    socket.setTimeout(INBOX_TIMEOUT_MS, () => finish({ ok: false, error: new Error("Timed out writing to the session inbox") }));
+    socket.once("error", (error) => finish({ ok: false, error }));
+    socket.once("connect", () => {
+      socket.end(payload, () => finish({ ok: true, value: void 0 }));
+    });
+  });
+}
+
+// src/talk_to_figma_mcp/session-channel-memory.ts
+import { mkdirSync, readFileSync as readFileSync2, writeFileSync } from "node:fs";
+import { homedir as homedir3 } from "node:os";
+import { join as join2 } from "node:path";
+function readRememberedChannel(identity, environment = process.env) {
+  const memoryPath = getChannelMemoryPath(identity, environment);
+  if (memoryPath === void 0) return void 0;
+  try {
+    const channel = readFileSync2(memoryPath, "utf8").trim();
+    return channel !== "" && channel.length <= MAX_CHANNEL_LENGTH ? channel : void 0;
+  } catch {
+    return void 0;
+  }
+}
+function rememberChannel(identity, channel, environment = process.env) {
+  if (channel.trim() === "") throw new Error("channel is required");
+  const memoryPath = getChannelMemoryPath(identity, environment);
+  if (memoryPath === void 0) return false;
+  try {
+    mkdirSync(join2(memoryPath, ".."), { recursive: true, mode: 448 });
+    writeFileSync(memoryPath, channel, { mode: 384 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+function getChannelMemoryPath(identity, environment) {
+  if (!identity.isClaudeSession || identity.isBackground || !isSessionId(identity.id)) return void 0;
+  const stateDirectory = environment.TALK_TO_FIGMA_HOME ?? join2(homedir3(), ".talk-to-figma");
+  return join2(stateDirectory, "session-channels", identity.id);
+}
+
 // src/talk_to_figma_mcp/server.ts
 var logger = {
   info: (message) => process.stderr.write(`[INFO] ${message}
@@ -1243,6 +1316,7 @@ var pendingRequests = /* @__PURE__ */ new Map();
 var currentChannel = null;
 var lastJoinedChannel = process.env.TALK_TO_FIGMA_CHANNEL || null;
 var sessionIdentity = resolveSessionIdentity();
+if (lastJoinedChannel === null) lastJoinedChannel = readRememberedChannel(sessionIdentity) ?? null;
 var server = new McpServer(
   {
     name: "TalkToFigmaMCP",
@@ -1250,6 +1324,7 @@ var server = new McpServer(
   },
   { capabilities: CHANNEL_CAPABILITIES, instructions: DESIGN_REQUEST_INSTRUCTIONS }
 );
+var sessionInboxAddress = resolveSessionInboxAddress(process.env);
 var designRequests = new DesignRequestService(server, {
   sendToRelay: (message) => {
     if (!ws || ws.readyState !== WebSocket.OPEN) return false;
@@ -1257,7 +1332,8 @@ var designRequests = new DesignRequestService(server, {
     return true;
   },
   getCurrentChannel: () => currentChannel,
-  log: (message) => logger.info(message)
+  log: (message) => logger.info(message),
+  wakeSession: sessionInboxAddress === void 0 ? void 0 : (text) => postToSessionInbox(sessionInboxAddress, text)
 });
 installToolResultNotice(server, () => designRequests.getPendingNotice());
 designRequests.registerTools();
@@ -3578,6 +3654,9 @@ async function joinChannel(channelName) {
     await sendCommandToFigma("join", { channel: channelName });
     currentChannel = channelName;
     lastJoinedChannel = channelName;
+    if (!rememberChannel(sessionIdentity, channelName) && sessionIdentity.isClaudeSession && !sessionIdentity.isBackground) {
+      logger.warn(`Could not remember channel ${channelName} for the next server start`);
+    }
     logger.info(`Joined channel: ${channelName}`);
     void refreshCommandCatalog();
   } catch (error) {

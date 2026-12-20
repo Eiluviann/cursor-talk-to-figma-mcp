@@ -19,6 +19,8 @@ import {
   installToolResultNotice,
 } from "./design-request-inbox.js";
 import { readRelayPairingCode, resolveSessionIdentity } from "./session-identity.js";
+import { postToSessionInbox, resolveSessionInboxAddress } from "./session-inbox.js";
+import { readRememberedChannel, rememberChannel } from "./session-channel-memory.js";
 
 // Define TypeScript interfaces for Figma responses
 interface FigmaResponse {
@@ -92,6 +94,8 @@ let lastJoinedChannel: string | null = process.env.TALK_TO_FIGMA_CHANNEL || null
 
 // The session this server stands for; the plugin stamps it on the nodes this server makes.
 const sessionIdentity = resolveSessionIdentity();
+// A restarted server rejoins the channel its session last used, so design requests reach it again.
+if (lastJoinedChannel === null) lastJoinedChannel = readRememberedChannel(sessionIdentity) ?? null;
 
 // Create MCP server
 const server = new McpServer(
@@ -102,6 +106,7 @@ const server = new McpServer(
   { capabilities: CHANNEL_CAPABILITIES, instructions: DESIGN_REQUEST_INSTRUCTIONS }
 );
 
+const sessionInboxAddress = resolveSessionInboxAddress(process.env);
 const designRequests = new DesignRequestService(server, {
   sendToRelay: (message) => {
     if (!ws || ws.readyState !== WebSocket.OPEN) return false;
@@ -110,6 +115,7 @@ const designRequests = new DesignRequestService(server, {
   },
   getCurrentChannel: () => currentChannel,
   log: (message) => logger.info(message),
+  wakeSession: sessionInboxAddress === undefined ? undefined : (text) => postToSessionInbox(sessionInboxAddress, text),
 });
 // Before any tool is registered, so every tool result can carry the waiting-requests notice.
 installToolResultNotice(server, () => designRequests.getPendingNotice());
@@ -3107,6 +3113,9 @@ async function joinChannel(channelName: string): Promise<void> {
     await sendCommandToFigma("join", { channel: channelName });
     currentChannel = channelName;
     lastJoinedChannel = channelName;
+    if (!rememberChannel(sessionIdentity, channelName) && sessionIdentity.isClaudeSession && !sessionIdentity.isBackground) {
+      logger.warn(`Could not remember channel ${channelName} for the next server start`);
+    }
     logger.info(`Joined channel: ${channelName}`);
     // The plugin may have joined first and announced its catalog before we were listening.
     void refreshCommandCatalog();
