@@ -90,10 +90,19 @@ figma.ui.onmessage = async (msg) => {
     case "save-channel":
       await saveChannel(msg.channel);
       break;
+    case "get-selection-owners":
+      figma.ui.postMessage(Object.assign({ type: "selection-owners" }, describeSelectionOwners()));
+      break;
+    case "load-pairing-code":
+      figma.ui.postMessage({ type: "pairing-code", code: await loadPairingCode() });
+      break;
+    case "save-pairing-code":
+      await savePairingCode(msg.code);
+      break;
     case "execute-command":
       // Execute commands received from UI (which gets them from WebSocket)
       try {
-        const result = await handleCommand(msg.command, msg.params);
+        const result = await runOwnedCommand(msg.command, msg.params, msg.owner);
         figma.ui.postMessage({
           type: "command-result",
           id: msg.id,
@@ -110,6 +119,11 @@ figma.ui.onmessage = async (msg) => {
       break;
   }
 };
+
+// The Ask Claude tab shows who made the selection.
+figma.on("selectionchange", () => {
+  figma.ui.postMessage(Object.assign({ type: "selection-owners" }, describeSelectionOwners()));
+});
 
 // Listen for plugin commands from menu
 figma.on("run", async ({ command }) => {

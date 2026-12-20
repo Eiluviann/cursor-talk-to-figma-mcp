@@ -6,7 +6,7 @@ import { buildCommandCatalog } from '../src/talk_to_figma_mcp/command-catalog.js
 import { EXTENDED_TOOL_DEFINITIONS } from '../src/talk_to_figma_mcp/extended-tools.js';
 
 const PLUGIN_DIRECTORY = join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'cursor_mcp_plugin');
-const PLUGIN_SOURCE_FILES = ['code.js', 'extended-commands.js'];
+const PLUGIN_SOURCE_FILES = ['code.js', 'extended-commands.js', 'ownership.js'];
 const PLUGIN_OUTPUT_FILE = join(PLUGIN_DIRECTORY, 'build', 'code.js');
 
 // The Figma plugin sandbox rejects newer syntax such as `??` and `?.`, so lower it to ES2017.

@@ -55,6 +55,8 @@ const EXTENDED_COMMAND_HANDLERS = {
   set_reactions: setReactions,
   create_flow_starting_point: createFlowStartingPoint,
   execute_plugin_code: executePluginCode,
+  get_node_owners: getNodeOwners,
+  claim_nodes: claimNodes,
 };
 
 // --- Shapes ----------------------------------------------------------------
@@ -713,14 +715,21 @@ async function executePluginCode(params) {
   if (!params.code) throw new Error("Missing code parameter");
   const run = compilePluginCode(params.code);
   const tracker = createCreationTracker();
+  // Read by runOwnedCommand to stamp the calling session on what the code made; rolled-back nodes are skipped there.
+  const createdNodeSink = params[CREATED_NODE_SINK];
+  const reportCreatedNodes = () => {
+    if (Array.isArray(createdNodeSink)) createdNodeSink.push(...tracker.created.nodes.map((node) => node.id));
+  };
   let result;
   try {
     result = await run(tracker.figma, params.args === undefined ? {} : params.args, pluginCodeState);
   } catch (error) {
+    reportCreatedNodes();
     const created = listStillPresent(tracker.created);
     const rollback = params.rollback ? await removeCreated(created, tracker.createdNodeIds) : undefined;
     throw new Error(describePluginCodeError(error, created, rollback));
   }
+  reportCreatedNodes();
   // Serialized outside the try: a result that cannot be serialized is not a reason to roll back.
   return { result: toSerializable(result), plugin: PLUGIN_SESSION };
 }

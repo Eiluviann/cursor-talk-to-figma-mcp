@@ -1,11 +1,25 @@
 #!/usr/bin/env bun
 
 import { Server, ServerWebSocket } from "bun";
+import { createRelayDesignRequests } from "./relay/relay-design-requests.js";
 
 // Store clients by channel
 const channels = new Map<string, Set<ServerWebSocket<any>>>();
 // Sockets that joined as the Figma plugin, so a channel listing can say which channels have one.
 const pluginSockets = new WeakSet<ServerWebSocket<any>>();
+// The channel each socket joined last; the relay keeps sockets in channels they left.
+const socketChannels = new WeakMap<ServerWebSocket<any>, string>();
+
+const designRequests = createRelayDesignRequests<ServerWebSocket<any>>(
+  (socket) => socketChannels.get(socket),
+  (channel) => channels.get(channel) ?? [],
+);
+
+// The relay, not the sender, says who a command is from, so a page on this port cannot stamp nodes as a session's.
+function withCommandOwner(ws: ServerWebSocket<any>, message: any) {
+  if (!message || typeof message !== "object" || !message.command) return message;
+  return { ...message, owner: designRequests.router.getCommandOwner(ws) };
+}
 
 function handleConnection(ws: ServerWebSocket<any>) {
   // Don't add to clients immediately - wait for channel join
@@ -80,6 +94,11 @@ const server = Bun.serve({
     message(ws: ServerWebSocket<any>, message: string | Buffer) {
       try {
         const data = JSON.parse(message as string);
+        // Pairing codes and prompts are not logged.
+        if (data && typeof data === "object" && designRequests.router.handleMessage(ws, data)) {
+          console.log(`Design request message: ${data.type}`);
+          return;
+        }
         console.log(`\n=== Received message from client ===`);
         console.log(`Type: ${data.type}, Channel: ${data.channel || 'N/A'}`);
         if (data.message?.command) {
@@ -87,7 +106,7 @@ const server = Bun.serve({
         } else if (data.message?.result) {
           console.log(`Response: ID: ${data.id}, Has Result: ${!!data.message.result}`);
         }
-        console.log(`Full message:`, JSON.stringify(data, null, 2));
+        console.log(`Full message:`, JSON.stringify({ ...data, pairingCode: data.pairingCode === undefined ? undefined : "[redacted]" }, null, 2));
 
         if (data.type === "list_channels") {
           const openChannels = [...channels.entries()]
@@ -120,6 +139,8 @@ const server = Bun.serve({
           const channelClients = channels.get(channelName)!;
           channelClients.add(ws);
           if (data.role === "figma-plugin") pluginSockets.add(ws);
+          socketChannels.set(ws, channelName);
+          designRequests.router.registerJoin(ws, data, channelName);
 
           console.log(`\n✓ Client joined channel "${channelName}" (${channelClients.size} total clients)`);
 
@@ -180,7 +201,7 @@ const server = Bun.serve({
               broadcastCount++;
               const broadcastMessage = {
                 type: "broadcast",
-                message: data.message,
+                message: withCommandOwner(ws, data.message),
                 sender: "peer",
                 channel: channelName
               };
@@ -220,8 +241,11 @@ const server = Bun.serve({
       channels.forEach((clients) => {
         clients.delete(ws);
       });
+      designRequests.router.handleClose(ws);
     }
   }
 });
 
 console.log(`WebSocket server running on port ${server.port}`);
+console.log(`Pairing code for the plugin's Ask Claude tab: ${designRequests.pairingCode} (stored in ${designRequests.pairingCodePath})`);
+console.log(`Background sessions: ${designRequests.isBackgroundEnabled ? "on" : "off (TALK_TO_FIGMA_BACKGROUND_SESSIONS=off)"}`);

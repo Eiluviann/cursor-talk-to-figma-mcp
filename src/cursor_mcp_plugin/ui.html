@@ -250,6 +250,62 @@
       .operation-error {
         color: #ff9999;
       }
+      /* Ask Claude tab */
+      select,
+      textarea {
+        border: 1px solid #444444;
+        border-radius: 4px;
+        padding: 8px;
+        margin-bottom: 12px;
+        font-size: 14px;
+        font-family: inherit;
+        width: 100%;
+        box-sizing: border-box;
+        background-color: #2d2d2d;
+        color: #e0e0e0;
+      }
+      textarea {
+        resize: vertical;
+      }
+      .ask-hint {
+        font-size: 12px;
+        color: #999999;
+        margin: 0 0 12px;
+      }
+      .ask-selection-node {
+        font-size: 12px;
+        margin-bottom: 4px;
+      }
+      .ask-owner {
+        color: #66b3ff;
+      }
+      .ask-request {
+        border: 1px solid #444444;
+        border-radius: 6px;
+        padding: 8px;
+        margin-bottom: 8px;
+        font-size: 12px;
+      }
+      .ask-request-state {
+        font-weight: 600;
+        text-transform: capitalize;
+      }
+      .ask-request-state.done {
+        color: #4ade80;
+      }
+      .ask-request-state.failed,
+      .ask-request-state.cancelled {
+        color: #ff9999;
+      }
+      .ask-request-message {
+        white-space: pre-wrap;
+        margin-top: 6px;
+        color: #cccccc;
+      }
+      .ask-buttons {
+        display: flex;
+        gap: 8px;
+      }
     </style>
   </head>
 
@@ -264,6 +320,7 @@
 
       <div class="tabs">
         <div id="tab-connection" class="tab active">Connection</div>
+        <div id="tab-ask" class="tab">Ask Claude</div>
         <div id="tab-about" class="tab">About</div>
       </div>
 
@@ -350,6 +407,38 @@
             <div id="progress-status">Not started</div>
             <div id="progress-percentage">0%</div>
           </div>
+        </div>
+      </div>
+
+      <div id="content-ask" class="tab-content">
+        <div id="ask-offline" class="status disconnected">
+          Connect on the Connection tab first.
+        </div>
+        <div id="ask-pairing" class="section hidden">
+          <h2>Pair with the relay</h2>
+          <p class="ask-hint">
+            Paste the pairing code that <code>bun socket</code> printed. Only a
+            paired panel can send prompts to your Claude sessions.
+          </p>
+          <input id="ask-pairing-code" type="password" placeholder="Pairing code" autocomplete="off" />
+          <button id="ask-pair" class="primary" style="width: 100%">Pair</button>
+          <div id="ask-pairing-status" class="status disconnected hidden"></div>
+        </div>
+        <div id="ask-compose" class="section hidden">
+          <h2>Selection</h2>
+          <div id="ask-selection" class="ask-hint">Nothing selected</div>
+          <label for="ask-target">Send to</label>
+          <select id="ask-target"></select>
+          <label for="ask-text">What should change?</label>
+          <textarea id="ask-text" rows="5" placeholder="Make the header 8px taller and use the brand blue"></textarea>
+          <div class="ask-buttons">
+            <button id="ask-send" class="primary" style="flex: 1">Send (Cmd+Enter)</button>
+            <button id="ask-unpair" class="secondary">Unpair</button>
+          </div>
+        </div>
+        <div id="ask-requests" class="section hidden">
+          <h2>Requests</h2>
+          <div id="ask-log"></div>
         </div>
       </div>
 
@@ -504,6 +593,7 @@
         }
 
         connectionStatus.innerHTML = statusMessage;
+        askRender();
         connectionStatus.className = `status ${
           isConnected ? "connected" : "disconnected"
         }`;
@@ -563,6 +653,7 @@
           state.socket.onmessage = (event) => {
             try {
               const data = JSON.parse(event.data);
+              if (askHandleSocketMessage(data)) return;
               console.log("Received message:", data);
 
               if (data.type === "system") {
@@ -582,6 +673,7 @@
                   state.joinedAt = Date.now();
                   announcePluginPresence("plugin_hello");
                   announceCommandCatalog();
+                  askOnJoined();
 
                   // Notify the plugin code
                   parent.postMessage(
@@ -748,6 +840,7 @@
                   id: data.id,
                   command: data.command,
                   params: data.params,
+                  owner: data.owner,
                 },
               },
               "*"
@@ -1005,6 +1098,12 @@
           case "analytics-client-id":
             analytics.setClientId(message.clientId);
             break;
+          case "selection-owners":
+            askOnSelection(message);
+            break;
+          case "pairing-code":
+            askOnPairingCodeLoaded(message.code);
+            break;
         }
       };
 
@@ -1036,6 +1135,280 @@
           null,
           2
         );
+      }
+    </script>
+    <script>
+      // Ask Claude tab: send a prompt about the selection to the session that made it.
+      const ASK_FINAL_STATES = new Set(['done', 'failed', 'cancelled']);
+      const ASK_CANCELLABLE_STATES = new Set(['queued', 'running']);
+      const askState = {
+        pairingCode: '',
+        isPaired: false,
+        selection: { nodes: [], context: { fileName: '', pageId: '', pageName: '' } },
+        sessions: { online: [], known: [], isBackgroundEnabled: false },
+        sessionsRequestId: null,
+        requests: [],
+      };
+      const askElements = {
+        offline: document.getElementById('ask-offline'),
+        pairing: document.getElementById('ask-pairing'),
+        pairingCode: document.getElementById('ask-pairing-code'),
+        pairButton: document.getElementById('ask-pair'),
+        pairingStatus: document.getElementById('ask-pairing-status'),
+        compose: document.getElementById('ask-compose'),
+        selection: document.getElementById('ask-selection'),
+        target: document.getElementById('ask-target'),
+        text: document.getElementById('ask-text'),
+        sendButton: document.getElementById('ask-send'),
+        unpairButton: document.getElementById('ask-unpair'),
+        requests: document.getElementById('ask-requests'),
+        log: document.getElementById('ask-log'),
+      };
+
+      askElements.pairButton.addEventListener('click', () => {
+        askState.pairingCode = askElements.pairingCode.value.trim();
+        parent.postMessage({ pluginMessage: { type: 'save-pairing-code', code: askState.pairingCode } }, '*');
+        askSendToRelay({ type: 'pair', code: askState.pairingCode });
+      });
+      askElements.unpairButton.addEventListener('click', () => {
+        askState.pairingCode = '';
+        askState.isPaired = false;
+        parent.postMessage({ pluginMessage: { type: 'save-pairing-code', code: '' } }, '*');
+        askSendToRelay({ type: 'pair', code: '' });
+        askRender();
+      });
+      askElements.sendButton.addEventListener('click', askSubmit);
+      askElements.text.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) askSubmit();
+      });
+      askElements.target.addEventListener('focus', askRequestSessions);
+      document.getElementById('tab-ask').addEventListener('click', () => {
+        parent.postMessage({ pluginMessage: { type: 'get-selection-owners' } }, '*');
+        askRequestSessions();
+      });
+
+      parent.postMessage({ pluginMessage: { type: 'load-pairing-code' } }, '*');
+      parent.postMessage({ pluginMessage: { type: 'get-selection-owners' } }, '*');
+
+      function askOnPairingCodeLoaded(code) {
+        askState.pairingCode = code || '';
+        askElements.pairingCode.value = askState.pairingCode;
+        if (state.connected && askState.pairingCode) askSendToRelay({ type: 'pair', code: askState.pairingCode });
+      }
+
+      function askOnJoined() {
+        if (askState.pairingCode) askSendToRelay({ type: 'pair', code: askState.pairingCode });
+      }
+
+      function askOnSelection(message) {
+        askState.selection = { nodes: message.nodes || [], context: message.context || askState.selection.context };
+        askRequestSessions();
+        askRenderSelection();
+        askRenderTargets(true);
+      }
+
+      /** @returns {boolean} True when the message belongs to the Ask Claude tab. */
+      function askHandleSocketMessage(data) {
+        if (!data || typeof data !== 'object') return false;
+        switch (data.type) {
+          case 'paired':
+            askState.isPaired = data.ok === true;
+            askElements.pairingStatus.textContent = askState.isPaired ? '' : 'That code does not match the one the relay printed.';
+            askElements.pairingStatus.classList.toggle('hidden', askState.isPaired || !askState.pairingCode);
+            if (askState.isPaired) askRequestSessions();
+            askRender();
+            return true;
+          case 'sessions':
+            if (data.id !== askState.sessionsRequestId) return true;
+            askState.sessions = {
+              online: data.online || [],
+              known: data.known || [],
+              isBackgroundEnabled: data.isBackgroundEnabled === true,
+            };
+            askRenderTargets(false);
+            return true;
+          case 'design_request_status':
+            askUpdateRequest(data);
+            return true;
+          case 'error':
+            if (data.code !== 'not_paired') return false;
+            askState.isPaired = false;
+            askRender();
+            return true;
+          default:
+            return false;
+        }
+      }
+
+      function askRequestSessions() {
+        if (!askState.isPaired) return;
+        askState.sessionsRequestId = generateId();
+        askSendToRelay({
+          type: 'list_sessions',
+          id: askState.sessionsRequestId,
+          sessionIds: askSelectionOwners().map((owner) => owner.id),
+        });
+      }
+
+      function askSubmit() {
+        const text = askElements.text.value.trim();
+        const target = askParseTarget(askElements.target.value);
+        if (!text || !target) return;
+        const requestId = generateId();
+        const request = {
+          requestId,
+          target,
+          text,
+          nodes: askState.selection.nodes.map(({ id, name, type }) => ({ id, name, type })),
+          context: askState.selection.context,
+        };
+        if (!askSendToRelay({ type: 'design_request', request })) return;
+        const targetLabel = askElements.target.selectedOptions[0] ? askElements.target.selectedOptions[0].textContent : '';
+        askState.requests.unshift({ requestId, text, targetLabel, target, state: 'sending', message: '', at: new Date() });
+        askElements.text.value = '';
+        askRenderLog();
+      }
+
+      function askUpdateRequest(status) {
+        const request = askState.requests.find((entry) => entry.requestId === status.requestId);
+        if (!request) return;
+        request.state = status.state;
+        // A pick-up note must not hide what Claude said before it.
+        if (status.message && !(status.state === 'picked_up' && request.message)) request.message = status.message;
+        request.at = new Date();
+        askRenderLog();
+      }
+
+      function askRender() {
+        const isConnected = state.connected;
+        askElements.offline.classList.toggle('hidden', isConnected);
+        askElements.pairing.classList.toggle('hidden', !isConnected || askState.isPaired);
+        askElements.compose.classList.toggle('hidden', !isConnected || !askState.isPaired);
+        askElements.requests.classList.toggle('hidden', askState.requests.length === 0);
+      }
+
+      function askRenderSelection() {
+        const { nodes } = askState.selection;
+        askElements.selection.replaceChildren();
+        if (nodes.length === 0) {
+          askElements.selection.textContent = 'Nothing selected; the prompt goes without nodes.';
+          return;
+        }
+        for (const node of nodes.slice(0, 8)) {
+          const row = document.createElement('div');
+          row.className = 'ask-selection-node';
+          row.textContent = `${node.name} (${node.type}) `;
+          const owner = document.createElement('span');
+          owner.className = 'ask-owner';
+          owner.textContent = node.owner ? `made by ${askLabelFor(node.owner)}` : 'no owner';
+          row.appendChild(owner);
+          askElements.selection.appendChild(row);
+        }
+        if (nodes.length > 8) {
+          const more = document.createElement('div');
+          more.textContent = `and ${nodes.length - 8} more`;
+          askElements.selection.appendChild(more);
+        }
+      }
+
+      // Lists connected sessions and background options; the selection's owner comes first.
+      function askRenderTargets(shouldResetChoice) {
+        const previousValue = askElements.target.value;
+        const owners = askSelectionOwners();
+        const ownerIds = new Set(owners.map((owner) => owner.id));
+        const options = [];
+        const online = askState.sessions.online.slice().sort((a, b) => Number(ownerIds.has(b.id)) - Number(ownerIds.has(a.id)));
+        for (const session of online) {
+          const notes = [ownerIds.has(session.id) ? 'made the selection' : '', session.channel !== state.channel ? 'other file' : ''].filter(Boolean);
+          options.push({ value: `session:${session.id}`, label: `${session.label}${notes.length ? ` (${notes.join(', ')})` : ''}` });
+        }
+        if (askState.sessions.isBackgroundEnabled) {
+          for (const known of askState.sessions.known) {
+            if (ownerIds.has(known.id) && known.isClaudeSession) {
+              options.push({ value: `fork:${known.id}`, label: `Background: continue from ${known.label}` });
+            }
+          }
+          options.push({ value: 'fresh', label: 'Background: new session' });
+        }
+        askElements.target.replaceChildren(
+          ...options.map((option) => {
+            const element = document.createElement('option');
+            element.value = option.value;
+            element.textContent = option.label;
+            return element;
+          })
+        );
+        const isPreviousAvailable = options.some((option) => option.value === previousValue);
+        askElements.target.value = !shouldResetChoice && isPreviousAvailable ? previousValue : askDefaultTarget(options, owners);
+        askElements.sendButton.disabled = options.length === 0;
+      }
+
+      function askDefaultTarget(options, owners) {
+        const primaryOwner = owners[0];
+        const preferred = primaryOwner ? [`session:${primaryOwner.id}`, `fork:${primaryOwner.id}`, 'fresh'] : ['fresh'];
+        const match = preferred.find((value) => options.some((option) => option.value === value));
+        return match || (options[0] ? options[0].value : '');
+      }
+
+      function askRenderLog() {
+        askRender();
+        askElements.log.replaceChildren(...askState.requests.slice(0, 20).map(askRenderRequest));
+      }
+
+      function askRenderRequest(request) {
+        const card = document.createElement('div');
+        card.className = 'ask-request';
+        const header = document.createElement('div');
+        const stateLabel = document.createElement('span');
+        stateLabel.className = `ask-request-state ${request.state}`;
+        stateLabel.textContent = request.state.replace('_', ' ');
+        header.append(stateLabel, ` to ${request.targetLabel}, ${request.at.toLocaleTimeString()}`);
+        const prompt = document.createElement('div');
+        prompt.textContent = request.text.length > 160 ? `${request.text.slice(0, 160)}...` : request.text;
+        card.append(header, prompt);
+        if (request.message) {
+          const message = document.createElement('div');
+          message.className = 'ask-request-message';
+          message.textContent = request.message;
+          card.appendChild(message);
+        }
+        if (request.target.kind === 'background' && ASK_CANCELLABLE_STATES.has(request.state)) {
+          const cancel = document.createElement('button');
+          cancel.className = 'secondary';
+          cancel.textContent = 'Cancel';
+          cancel.addEventListener('click', () => askSendToRelay({ type: 'design_request_cancel', requestId: request.requestId }));
+          card.appendChild(cancel);
+        }
+        return card;
+      }
+
+      function askSelectionOwners() {
+        const counts = new Map();
+        for (const node of askState.selection.nodes) {
+          if (!node.owner) continue;
+          const entry = counts.get(node.owner.id) || { owner: node.owner, count: 0 };
+          entry.count += 1;
+          counts.set(node.owner.id, entry);
+        }
+        return [...counts.values()].sort((a, b) => b.count - a.count).map((entry) => entry.owner);
+      }
+
+      function askLabelFor(owner) {
+        const session = askState.sessions.online.concat(askState.sessions.known).find((entry) => entry.id === owner.id);
+        return session ? session.label : owner.label;
+      }
+
+      function askParseTarget(value) {
+        if (value === 'fresh') return { kind: 'background' };
+        if (value.startsWith('fork:')) return { kind: 'background', forkSessionId: value.slice(5) };
+        if (value.startsWith('session:')) return { kind: 'session', sessionId: value.slice(8) };
+        return null;
+      }
+
+      function askSendToRelay(message) {
+        if (!state.socket || state.socket.readyState !== WebSocket.OPEN) return false;
+        state.socket.send(JSON.stringify(message));
+        return true;
       }
     </script>
   </body>

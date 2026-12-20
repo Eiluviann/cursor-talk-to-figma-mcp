@@ -581,6 +581,18 @@ export const EXTENDED_TOOL_DEFINITIONS = [
 		parameters: { nodeId: nodeIdSchema, name: z.string().optional() },
 	},
 	{
+		name: 'get_node_owners',
+		description:
+			'Say which session made each node: the owner stamped on the node or its nearest stamped ancestor. Prompts from the Figma plugin panel about a node go to its owner.',
+		parameters: { nodeIds: nodeIdsSchema },
+	},
+	{
+		name: 'claim_nodes',
+		description:
+			'Make this session the owner of nodes (and, by inheritance, of their unstamped descendants), so prompts about them from the Figma plugin panel come here. Replaces any earlier owner.',
+		parameters: { nodeIds: nodeIdsSchema },
+	},
+	{
 		name: 'execute_plugin_code',
 		description: [
 			'Run JavaScript inside the Figma plugin as the body of an async function and return { result, plugin }. Use only when no dedicated tool fits; it can change or delete anything in the open file.',

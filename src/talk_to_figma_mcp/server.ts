@@ -12,6 +12,13 @@ import {
   DESCRIBE_COMMANDS_COMMAND,
   parseCommandCatalog,
 } from "./command-catalog.js";
+import {
+  CHANNEL_CAPABILITIES,
+  DESIGN_REQUEST_INSTRUCTIONS,
+  DesignRequestService,
+  installToolResultNotice,
+} from "./design-request-inbox.js";
+import { readRelayPairingCode, resolveSessionIdentity } from "./session-identity.js";
 
 // Define TypeScript interfaces for Figma responses
 interface FigmaResponse {
@@ -80,13 +87,33 @@ const pendingRequests = new Map<string, {
 // Track which channel each client is in
 let currentChannel: string | null = null;
 // Rejoined after the relay connection drops, so a plugin that keeps its channel reconnects without join_channel.
-let lastJoinedChannel: string | null = null;
+// TALK_TO_FIGMA_CHANNEL joins on start; background sessions use it.
+let lastJoinedChannel: string | null = process.env.TALK_TO_FIGMA_CHANNEL || null;
+
+// The session this server stands for; the plugin stamps it on the nodes this server makes.
+const sessionIdentity = resolveSessionIdentity();
 
 // Create MCP server
-const server = new McpServer({
-  name: "TalkToFigmaMCP",
-  version: "1.0.0",
+const server = new McpServer(
+  {
+    name: "TalkToFigmaMCP",
+    version: "1.0.0",
+  },
+  { capabilities: CHANNEL_CAPABILITIES, instructions: DESIGN_REQUEST_INSTRUCTIONS }
+);
+
+const designRequests = new DesignRequestService(server, {
+  sendToRelay: (message) => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    ws.send(JSON.stringify(message));
+    return true;
+  },
+  getCurrentChannel: () => currentChannel,
+  log: (message) => logger.info(message),
 });
+// Before any tool is registered, so every tool result can carry the waiting-requests notice.
+installToolResultNotice(server, () => designRequests.getPendingNotice());
+designRequests.registerTools();
 
 // Add command line argument parsing
 const args = process.argv.slice(2);
@@ -2906,6 +2933,11 @@ function connectToFigma(port: number = 3055) {
 
       const json = JSON.parse(data) as ProgressMessage;
 
+      if (json.type === 'design_request') {
+        designRequests.receive(json.request);
+        return;
+      }
+
       if (json.type === 'channels') {
         const request = json.id ? pendingRequests.get(json.id) : undefined;
         if (request) {
@@ -3136,11 +3168,13 @@ function sendCommandToFigma(
       id,
       type: command === "join" ? "join" : "message",
       ...(command === "join"
-        ? { channel: (params as any).channel }
+        ? { channel: (params as any).channel, role: "mcp-server", identity: sessionIdentity, pairingCode: readRelayPairingCode() }
         : { channel: currentChannel }),
       message: {
         id,
         command,
+        // The plugin stamps this on the nodes the command makes, so prompts about them find this session.
+        owner: { id: sessionIdentity.id, label: sessionIdentity.label },
         params: {
           ...(params as any),
           commandId: id, // Include the command ID in params
@@ -3416,7 +3450,7 @@ server.tool(
         content: [
           {
             type: "text",
-            text: `Successfully joined channel: ${channel}`,
+            text: `Successfully joined channel: ${channel}. Nodes you make are stamped as made by ${sessionIdentity.label}${sessionIdentity.isClaudeSession ? "" : " (not tied to a Claude Code session id, so they cannot be forked into a background session)"}.${readRelayPairingCode() === undefined ? " The relay has not written its pairing code yet, so prompts from the plugin panel cannot reach this session; start the relay with `bun socket`, then join again." : ""}`,
           },
         ],
       };
@@ -3450,6 +3484,8 @@ async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
   logger.info('FigmaMCP server running on stdio');
+  // The relay reconnect timer would otherwise keep an orphaned server alive after Claude Code exits.
+  process.stdin.on("end", () => process.exit(0));
 }
 
 // Run the server
