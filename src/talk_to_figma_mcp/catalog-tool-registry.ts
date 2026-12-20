@@ -21,6 +21,16 @@ export type CatalogChangeSummary = {
 	readonly skipped: readonly string[];
 };
 
+/** Per-command steps around the call to the plugin, for commands that need more than forwarding. */
+export type CommandHooks = {
+	/** Checks or rewrites the arguments; an error is returned to the caller without calling the plugin. */
+	readonly prepare?: (toolArguments: Record<string, unknown>) => Promise<Result<Record<string, unknown>>>;
+	/** Rewrites the plugin's result before it reaches the caller. */
+	readonly finish?: (result: unknown) => unknown;
+};
+
+type Result<T, E = Error> = { ok: true; value: T } | { ok: false; error: E };
+
 type CatalogTool = {
 	readonly registeredTool: RegisteredTool;
 	readonly signature: string;
@@ -37,11 +47,13 @@ type CatalogToolHandler = (toolArguments: Record<string, unknown>) => Promise<Ca
 export class CatalogToolRegistry {
 	readonly #server: McpServer;
 	readonly #sendCommand: SendCatalogCommand;
+	readonly #hooksByCommand: ReadonlyMap<string, CommandHooks>;
 	readonly #toolsByName = new Map<string, CatalogTool>();
 
-	constructor(server: McpServer, sendCommand: SendCatalogCommand) {
+	constructor(server: McpServer, sendCommand: SendCatalogCommand, hooksByCommand: ReadonlyMap<string, CommandHooks> = new Map()) {
 		this.#server = server;
 		this.#sendCommand = sendCommand;
+		this.#hooksByCommand = hooksByCommand;
 	}
 
 	get toolNames(): string[] {
@@ -124,14 +136,22 @@ export class CatalogToolRegistry {
 	}
 
 	#createHandler(commandName: string, timeoutMs: number | undefined): CatalogToolHandler {
+		const hooks = this.#hooksByCommand.get(commandName);
 		return async (toolArguments) => {
 			try {
-				const result = await this.#sendCommand(commandName, toolArguments, timeoutMs);
-				return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) ?? 'null' }] };
+				const prepared: Result<Record<string, unknown>> = hooks?.prepare === undefined ? { ok: true, value: toolArguments } : await hooks.prepare(toolArguments);
+				// Compared with false because the project's non-strict config does not narrow on !prepared.ok.
+				if (prepared.ok === false) return createErrorResult(commandName, prepared.error.message);
+				const result = await this.#sendCommand(commandName, prepared.value, timeoutMs);
+				const finishedResult = hooks?.finish === undefined ? result : hooks.finish(result);
+				return { content: [{ type: 'text', text: JSON.stringify(finishedResult, null, 2) ?? 'null' }] };
 			} catch (error) {
-				const message = error instanceof Error ? error.message : String(error);
-				return { content: [{ type: 'text', text: `Error in ${commandName}: ${message}` }], isError: true };
+				return createErrorResult(commandName, error instanceof Error ? error.message : String(error));
 			}
 		};
 	}
+}
+
+function createErrorResult(commandName: string, message: string): CallToolResult {
+	return { content: [{ type: 'text', text: `Error in ${commandName}: ${message}` }], isError: true };
 }

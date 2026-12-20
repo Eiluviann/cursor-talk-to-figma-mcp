@@ -2,6 +2,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { CatalogToolRegistry, type SendCatalogCommand } from './catalog-tool-registry.js';
 import type { CommandDefinition } from './command-catalog.js';
+import { createExecutePluginCodeHooks } from './plugin-code-command.js';
 
 const colorSchema = z
 	.union([
@@ -581,10 +582,21 @@ export const EXTENDED_TOOL_DEFINITIONS = [
 	},
 	{
 		name: 'execute_plugin_code',
-		description:
-			'Run JavaScript inside the Figma plugin as the body of an async function with `figma` in scope, and return its JSON-serializable result. Use only when no dedicated tool fits; it can change or delete anything in the open file',
+		description: [
+			'Run JavaScript inside the Figma plugin as the body of an async function and return { result, plugin }. Use only when no dedicated tool fits; it can change or delete anything in the open file.',
+			'In scope: `figma`, `args` (the args parameter plus any argsFiles) and `state`, an object kept between calls.',
+			'The plugin runs with documentAccess "dynamic-page": sync getters such as instance.mainComponent, figma.getNodeById and figma.getStyleById throw, so use the async forms (getMainComponentAsync, getNodeByIdAsync, getStyleByIdAsync, figma.setCurrentPageAsync, page.loadAsync before reading another page).',
+			'`state` and anything put on globalThis last until the plugin is closed or reloaded; plugin.restartedSinceLastCall in the result says whether that happened since the previous call.',
+			'Syntax errors are reported with line and column before anything runs. A runtime error lists the nodes, styles, variables and collections created through figma.create* and figma.variables.create* before it; with rollback: true they are removed, except a created node that existing nodes were moved into. Clones, instances and edits to existing nodes are not tracked and never undone.',
+		].join(' '),
 		parameters: {
 			code: z.string().describe('Function body, e.g. "return figma.currentPage.selection.map(n => n.name);"'),
+			args: z.unknown().optional().describe('JSON value passed to the code as `args`; use it for data instead of inlining it in code'),
+			argsFiles: z
+				.record(z.string())
+				.optional()
+				.describe('Map of names to absolute file paths the server reads into args[name]; .json files are parsed, others passed as text. Files must be under the server working directory or the temp folder, unless TALK_TO_FIGMA_ARGS_ROOTS lists others'),
+			rollback: z.boolean().optional().describe('On a runtime error, remove the nodes, styles and variables the code created'),
 		},
 		timeoutMs: 120_000,
 	},
@@ -601,7 +613,8 @@ export type ExtendedFigmaCommand = (typeof EXTENDED_TOOL_DEFINITIONS)[number]['n
  * @param sendCommandToFigma Transport to the Figma plugin.
  */
 export function registerExtendedTools(server: McpServer, sendCommandToFigma: SendCatalogCommand): CatalogToolRegistry {
-	const registry = new CatalogToolRegistry(server, sendCommandToFigma);
+	const hooksByCommand = new Map([['execute_plugin_code', createExecutePluginCodeHooks()]]);
+	const registry = new CatalogToolRegistry(server, sendCommandToFigma, hooksByCommand);
 	registry.registerDefinitions(EXTENDED_TOOL_DEFINITIONS);
 	return registry;
 }

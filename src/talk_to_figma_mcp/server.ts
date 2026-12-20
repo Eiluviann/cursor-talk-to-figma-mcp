@@ -2906,6 +2906,16 @@ function connectToFigma(port: number = 3055) {
 
       const json = JSON.parse(data) as ProgressMessage;
 
+      if (json.type === 'channels') {
+        const request = json.id ? pendingRequests.get(json.id) : undefined;
+        if (request) {
+          clearTimeout(request.timeout);
+          pendingRequests.delete(json.id!);
+          request.resolve(json.channels);
+        }
+        return;
+      }
+
       // Handle progress updates
       if (json.type === 'progress_update') {
         const progressData = json.message.data as CommandProgressUpdate;
@@ -3003,6 +3013,56 @@ function connectToFigma(port: number = 3055) {
     logger.info('Attempting to reconnect in 2 seconds...');
     setTimeout(() => connectToFigma(port), 2000);
   });
+}
+
+type RelayChannel = { name: string; clients: number; hasFigmaPlugin: boolean };
+
+// Ask the relay which channels have clients in them.
+function listRelayChannels(timeoutMs: number = 5000): Promise<RelayChannel[]> {
+  return new Promise((resolve, reject) => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      connectToFigma();
+      reject(new Error("Not connected to the relay. Attempting to connect..."));
+      return;
+    }
+    const id = uuidv4();
+    const timeout = setTimeout(() => {
+      pendingRequests.delete(id);
+      reject(new Error("The relay did not answer; it may predate channel listing, so restart it with `bun socket`"));
+    }, timeoutMs);
+    pendingRequests.set(id, {
+      resolve: (channels: unknown) => resolve(Array.isArray(channels) ? channels.filter(isRelayChannel) : []),
+      reject,
+      timeout,
+      lastActivity: Date.now(),
+    });
+    ws.send(JSON.stringify({ id, type: "list_channels" }));
+  });
+}
+
+function isRelayChannel(value: unknown): value is RelayChannel {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "name" in value &&
+    typeof value.name === "string" &&
+    "clients" in value &&
+    typeof value.clients === "number" &&
+    "hasFigmaPlugin" in value &&
+    typeof value.hasFigmaPlugin === "boolean"
+  );
+}
+
+function describeRelayChannels(channels: RelayChannel[]): string {
+  if (channels.length === 0) {
+    return "No channels are open. Run the Talk to Figma plugin in Figma, then call join_channel with the channel it shows.";
+  }
+  const lines = channels.map(
+    (channel) =>
+      `- ${channel.name}: ${channel.clients} client(s)${channel.hasFigmaPlugin ? ", Figma plugin connected" : ""}` +
+      (channel.name === currentChannel ? " (joined)" : "")
+  );
+  return `Open channels:\n${lines.join("\n")}\nCall join_channel with one of these names.`;
 }
 
 // Function to join a channel
@@ -3340,26 +3400,15 @@ server.tool(
 // Update the join_channel tool
 server.tool(
   "join_channel",
-  "Join a specific channel to communicate with Figma",
+  "Join a specific channel to communicate with Figma. Call it without a channel to list the open channels and which have the Figma plugin in them.",
   {
     channel: z.string().describe("The name of the channel to join").default(""),
   },
   async ({ channel }: any) => {
     try {
       if (!channel) {
-        // If no channel provided, ask the user for input
-        return {
-          content: [
-            {
-              type: "text",
-              text: "Please provide a channel name to join:",
-            },
-          ],
-          followUp: {
-            tool: "join_channel",
-            description: "Join the specified channel",
-          },
-        };
+        const channels = await listRelayChannels();
+        return { content: [{ type: "text", text: describeRelayChannels(channels) }] };
       }
 
       await joinChannel(channel);

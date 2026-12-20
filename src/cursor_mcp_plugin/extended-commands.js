@@ -699,12 +699,177 @@ async function createFlowStartingPoint(params) {
 
 // --- Escape hatch --------------------------------------------------------------
 
+// Identifies this run of the plugin, so callers can tell when globalThis and
+// pluginCodeState were reset by a reload.
+const PLUGIN_SESSION = {
+  id: Math.random().toString(36).slice(2, 10) + Date.now().toString(36),
+  startedAt: new Date().toISOString(),
+};
+
+// Passed to every execute_plugin_code call as `state`; lives until the plugin closes or reloads.
+const pluginCodeState = {};
+
 async function executePluginCode(params) {
   if (!params.code) throw new Error("Missing code parameter");
+  const run = compilePluginCode(params.code);
+  const tracker = createCreationTracker();
+  let result;
+  try {
+    result = await run(tracker.figma, params.args === undefined ? {} : params.args, pluginCodeState);
+  } catch (error) {
+    const created = listStillPresent(tracker.created);
+    const rollback = params.rollback ? await removeCreated(created, tracker.createdNodeIds) : undefined;
+    throw new Error(describePluginCodeError(error, created, rollback));
+  }
+  // Serialized outside the try: a result that cannot be serialized is not a reason to roll back.
+  return { result: toSerializable(result), plugin: PLUGIN_SESSION };
+}
+
+function compilePluginCode(code) {
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-  const run = new AsyncFunction("figma", params.code);
-  const result = await run(figma);
-  return toSerializable(result);
+  try {
+    return new AsyncFunction("figma", "args", "state", code);
+  } catch (error) {
+    throw new Error(`Code did not compile: ${describeThrown(error)}${describeErrorLocation(error)}`);
+  }
+}
+
+// Records only what this call makes through figma.create* and figma.variables.create*,
+// so nodes, styles and variables made elsewhere, or before the call, are never rolled back.
+// createComponentFromNode is left out: it converts an existing node.
+function createCreationTracker() {
+  const created = { nodes: [], styles: [], variables: [], collections: [] };
+  // Ids of every node made in this call, including the descendants createNodeFromSvg makes,
+  // so rollback can tell a created container that now holds existing nodes.
+  const createdNodeIds = new Set();
+  const recordCreated = (methodName, value) => {
+    if (!value || typeof value !== "object" || typeof value.remove !== "function") return value;
+    if (methodName === "createVariable") created.variables.push(value);
+    else if (methodName === "createVariableCollection") created.collections.push(value);
+    else if ("parent" in value) {
+      created.nodes.push(value);
+      createdNodeIds.add(value.id);
+      if (typeof value.findAll === "function") for (const descendant of value.findAll()) createdNodeIds.add(descendant.id);
+    } else if (methodName.endsWith("Style")) created.styles.push(value);
+    return value;
+  };
+  const trackedVariables = createTrackingProxy(figma.variables, recordCreated, {});
+  const trackedFigma = createTrackingProxy(figma, recordCreated, { variables: trackedVariables });
+  return { figma: trackedFigma, created, createdNodeIds };
+}
+
+// The target is an empty object: figma's own properties are non-configurable, and a
+// proxy over figma itself may not return a wrapped function for them.
+function createTrackingProxy(source, recordCreated, replacements) {
+  return new Proxy({}, {
+    get(_target, property) {
+      if (Object.prototype.hasOwnProperty.call(replacements, property)) return replacements[property];
+      const value = Reflect.get(source, property, source);
+      if (typeof value !== "function") return value;
+      const isFactory = typeof property === "string" && property.startsWith("create") && property !== "createComponentFromNode";
+      if (!isFactory) return value.bind(source);
+      return (...callArguments) => {
+        const made = value.apply(source, callArguments);
+        if (made && typeof made.then === "function") return made.then((resolved) => recordCreated(property, resolved));
+        return recordCreated(property, made);
+      };
+    },
+    set(_target, property, value) {
+      return Reflect.set(source, property, value, source);
+    },
+    has(_target, property) {
+      return property in source;
+    },
+  });
+}
+
+function listStillPresent(created) {
+  return {
+    nodes: created.nodes.filter((node) => !node.removed),
+    styles: created.styles,
+    variables: created.variables,
+    collections: created.collections,
+  };
+}
+
+// A created node that now holds a node made before the call, moved in by the code,
+// is kept: removing it would delete that node too. Variables go before their collections,
+// and objects are removed directly: the async id lookups can fail on a slow connection.
+async function removeCreated(created, createdNodeIds) {
+  const keptIds = [];
+  const failedIds = [];
+  for (const node of created.nodes) {
+    if (node.removed) continue;
+    const holdsExistingNode =
+      typeof node.findAll === "function" && node.findAll((descendant) => !createdNodeIds.has(descendant.id)).length > 0;
+    if (holdsExistingNode) {
+      keptIds.push(node.id);
+      continue;
+    }
+    try {
+      node.remove();
+    } catch (error) {
+      failedIds.push(`${node.id} (${describeThrown(error)})`);
+    }
+  }
+  for (const item of [...created.styles, ...created.variables, ...created.collections]) {
+    try {
+      item.remove();
+    } catch (error) {
+      // The code may already have removed what it created.
+      if (!/does not exist|already removed/i.test(describeThrown(error))) failedIds.push(`${item.id} (${describeThrown(error)})`);
+    }
+  }
+  return { keptIds, failedIds };
+}
+
+function describePluginCodeError(error, created, rollback) {
+  const lines = [describeThrown(error) + describeErrorLocation(error)];
+  const createdParts = [
+    created.nodes.length ? `nodes ${created.nodes.map((node) => node.id).join(", ")}` : "",
+    created.styles.length ? `styles ${created.styles.map((style) => style.id).join(", ")}` : "",
+    created.variables.length ? `variables ${created.variables.map((variable) => variable.id).join(", ")}` : "",
+    created.collections.length ? `collections ${created.collections.map((collection) => collection.id).join(", ")}` : "",
+  ].filter(Boolean);
+  if (createdParts.length === 0) {
+    lines.push("Nothing was created through figma.create* before the error.");
+  } else if (rollback) {
+    lines.push(`Created before the error: ${createdParts.join("; ")}. Rolled back; edits to existing nodes were not undone.`);
+    if (rollback.keptIds.length) {
+      lines.push(`Kept, because they hold nodes this call did not make through figma.create* (moved in, cloned or instances): nodes ${rollback.keptIds.join(", ")}.`);
+    }
+    if (rollback.failedIds.length) lines.push(`Could not remove: ${rollback.failedIds.join(", ")}.`);
+  } else {
+    lines.push(`Created before the error and left in place: ${createdParts.join("; ")}. Pass rollback: true to remove them on error.`);
+  }
+  return lines.join("\n");
+}
+
+function describeThrown(error) {
+  if (error instanceof Error) return `${error.name}: ${error.message}`;
+  return `Thrown value: ${String(error)}`;
+}
+
+// The sandbox reports the caller's code as "<input>:line:column", counting the lines
+// the Function constructor adds before the body, so map that frame back to body lines.
+function describeErrorLocation(error) {
+  if (!error || typeof error !== "object" || typeof error.stack !== "string") return "";
+  const inputFrame = /<input>:(\d+):(\d+)/.exec(error.stack);
+  if (!inputFrame) return "";
+  const line = Number(inputFrame[1]) - FUNCTION_BODY_LINE_OFFSET;
+  return line >= 1 ? ` (line ${line}, column ${inputFrame[2]})` : "";
+}
+
+const FUNCTION_BODY_LINE_OFFSET = measureFunctionBodyLineOffset();
+
+function measureFunctionBodyLineOffset() {
+  try {
+    new Function("figma", "args", "state", "throw new Error()")();
+  } catch (error) {
+    const inputFrame = typeof error.stack === "string" ? /<input>:(\d+):\d+/.exec(error.stack) : null;
+    if (inputFrame) return Number(inputFrame[1]) - 1;
+  }
+  return 0;
 }
 
 // --- Helpers -------------------------------------------------------------------

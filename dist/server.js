@@ -6,7 +6,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z as z4 } from "zod";
 import WebSocket from "ws";
 import { v4 as uuidv4 } from "uuid";
-import { readFile } from "fs/promises";
+import { readFile as readFile2 } from "fs/promises";
 
 // src/talk_to_figma_mcp/extended-tools.ts
 import { z as z3 } from "zod";
@@ -204,10 +204,12 @@ function isRecord2(value) {
 var CatalogToolRegistry = class {
   #server;
   #sendCommand;
+  #hooksByCommand;
   #toolsByName = /* @__PURE__ */ new Map();
-  constructor(server2, sendCommand) {
+  constructor(server2, sendCommand, hooksByCommand = /* @__PURE__ */ new Map()) {
     this.#server = server2;
     this.#sendCommand = sendCommand;
+    this.#hooksByCommand = hooksByCommand;
   }
   get toolNames() {
     return [...this.#toolsByName.keys()];
@@ -277,17 +279,159 @@ var CatalogToolRegistry = class {
     this.#toolsByName.delete(toolName);
   }
   #createHandler(commandName, timeoutMs) {
+    const hooks = this.#hooksByCommand.get(commandName);
     return async (toolArguments) => {
       try {
-        const result = await this.#sendCommand(commandName, toolArguments, timeoutMs);
-        return { content: [{ type: "text", text: JSON.stringify(result, null, 2) ?? "null" }] };
+        const prepared = hooks?.prepare === void 0 ? { ok: true, value: toolArguments } : await hooks.prepare(toolArguments);
+        if (prepared.ok === false) return createErrorResult(commandName, prepared.error.message);
+        const result = await this.#sendCommand(commandName, prepared.value, timeoutMs);
+        const finishedResult = hooks?.finish === void 0 ? result : hooks.finish(result);
+        return { content: [{ type: "text", text: JSON.stringify(finishedResult, null, 2) ?? "null" }] };
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        return { content: [{ type: "text", text: `Error in ${commandName}: ${message}` }], isError: true };
+        return createErrorResult(commandName, error instanceof Error ? error.message : String(error));
       }
     };
   }
 };
+function createErrorResult(commandName, message) {
+  return { content: [{ type: "text", text: `Error in ${commandName}: ${message}` }], isError: true };
+}
+
+// src/talk_to_figma_mcp/plugin-code-command.ts
+import { readFile, realpath, stat } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { delimiter, extname, isAbsolute, relative, sep } from "node:path";
+import { Script } from "node:vm";
+var MAX_ARGS_FILES_BYTES = 4 * 1024 * 1024;
+var ARGS_ROOTS_ENVIRONMENT_VARIABLE = "TALK_TO_FIGMA_ARGS_ROOTS";
+var SYNTAX_CHECK_FILENAME = "plugin-code.js";
+function createExecutePluginCodeHooks() {
+  let lastSessionId;
+  return {
+    async prepare(toolArguments) {
+      const syntaxError = findSyntaxError(toolArguments.code);
+      if (syntaxError !== void 0) return { ok: false, error: new Error(syntaxError) };
+      return loadArgsFiles(toolArguments);
+    },
+    finish(result) {
+      const session = readPluginSession(result);
+      if (session === void 0 || typeof result !== "object" || result === null) return result;
+      const isRestarted = lastSessionId !== void 0 && lastSessionId !== session.id;
+      lastSessionId = session.id;
+      return { ...result, plugin: { ...session, restartedSinceLastCall: isRestarted } };
+    }
+  };
+}
+function findSyntaxError(code) {
+  if (typeof code !== "string") return void 0;
+  try {
+    new Script(`(async function (figma, args, state) {
+${code}
+})`, { filename: SYNTAX_CHECK_FILENAME, lineOffset: -1 });
+    return void 0;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) return void 0;
+    return describeSyntaxError(error, code);
+  }
+}
+async function loadArgsFiles(toolArguments) {
+  const { argsFiles, ...forwardedArguments } = toolArguments;
+  if (argsFiles === void 0) return { ok: true, value: forwardedArguments };
+  if (!isPlainObject(argsFiles)) return { ok: false, error: new Error("argsFiles must map names to file paths") };
+  const baseArgs = forwardedArguments.args ?? {};
+  if (!isPlainObject(baseArgs)) return { ok: false, error: new Error("args must be an object when argsFiles is given") };
+  const loadedEntries = await loadFileEntries(argsFiles);
+  if (loadedEntries.ok === false) return loadedEntries;
+  return { ok: true, value: { ...forwardedArguments, args: { ...baseArgs, ...Object.fromEntries(loadedEntries.value) } } };
+}
+async function loadFileEntries(argsFiles) {
+  const entries = [];
+  let totalBytes = 0;
+  for (const [argumentName, filePath] of Object.entries(argsFiles)) {
+    if (typeof filePath !== "string" || !isAbsolute(filePath)) {
+      return { ok: false, error: new Error(`argsFiles.${argumentName} must be an absolute file path`) };
+    }
+    const loaded = await loadArgsFile(filePath);
+    if (loaded.ok === false) return { ok: false, error: new Error(`argsFiles.${argumentName}: ${loaded.error.message}`) };
+    totalBytes += loaded.value.byteLength;
+    if (totalBytes > MAX_ARGS_FILES_BYTES) {
+      return { ok: false, error: new Error(`argsFiles total more than ${MAX_ARGS_FILES_BYTES} bytes`) };
+    }
+    entries.push([argumentName, loaded.value.content]);
+  }
+  return { ok: true, value: entries };
+}
+async function loadArgsFile(filePath) {
+  try {
+    const resolvedPath = await realpath(filePath);
+    const allowedRoots = await getAllowedArgsRoots();
+    if (!allowedRoots.some((root) => isInside(root, resolvedPath))) {
+      return {
+        ok: false,
+        error: new Error(`not inside an allowed folder (${allowedRoots.join(", ")}); set ${ARGS_ROOTS_ENVIRONMENT_VARIABLE} to allow others`)
+      };
+    }
+    const fileStats = await stat(resolvedPath);
+    if (!fileStats.isFile()) return { ok: false, error: new Error("not a regular file") };
+    if (fileStats.size > MAX_ARGS_FILES_BYTES) return { ok: false, error: new Error("file is too large") };
+    const text = await readFile(resolvedPath, "utf8");
+    const content = extname(filePath).toLowerCase() === ".json" ? JSON.parse(text) : text;
+    return { ok: true, value: { content, byteLength: fileStats.size } };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error : new Error(String(error)) };
+  }
+}
+async function getAllowedArgsRoots() {
+  const configuredRoots = process.env[ARGS_ROOTS_ENVIRONMENT_VARIABLE]?.split(delimiter).filter(Boolean);
+  const candidateRoots = configuredRoots?.length ? configuredRoots : [process.cwd(), tmpdir(), "/tmp"];
+  const resolvedRoots = await Promise.all(candidateRoots.map((root) => realpath(root).catch(() => void 0)));
+  const homeFolder = await realpath(homedir()).catch(() => homedir());
+  const safeRoots = resolvedRoots.filter(
+    (root) => root !== void 0 && root !== sep && !isInside(root, homeFolder)
+  );
+  return [...new Set(safeRoots)];
+}
+function isInside(root, candidatePath) {
+  const relativePath = relative(root, candidatePath);
+  const isOutside = relativePath === ".." || relativePath.startsWith(`..${sep}`) || isAbsolute(relativePath);
+  return !isOutside;
+}
+function describeSyntaxError(error, code) {
+  const stackLines = (error.stack ?? "").split("\n");
+  const locationMatch = new RegExp(`^${SYNTAX_CHECK_FILENAME}:(\\d+)$`).exec(stackLines[0] ?? "");
+  const lineNumber = locationMatch?.[1] === void 0 ? Number.NaN : Number(locationMatch[1]);
+  if (!Number.isInteger(lineNumber)) return `SyntaxError: ${error.message}`;
+  const caretLine = stackLines[2] ?? "";
+  const caretIndex = caretLine.indexOf("^");
+  const columnNumber = caretIndex === -1 ? void 0 : caretIndex + 1;
+  const position = columnNumber === void 0 ? `line ${lineNumber}` : `line ${lineNumber}, column ${columnNumber}`;
+  return `SyntaxError: ${error.message} at ${position}
+${formatCodeExcerpt(code, lineNumber, columnNumber)}`;
+}
+function formatCodeExcerpt(code, lineNumber, columnNumber) {
+  const codeLines = code.split("\n");
+  const firstLine = Math.max(1, lineNumber - 2);
+  const lastLine = Math.min(codeLines.length, lineNumber + 1);
+  const gutterWidth = String(lastLine).length;
+  const excerpt = [];
+  for (let currentLine = firstLine; currentLine <= lastLine; currentLine++) {
+    const marker = currentLine === lineNumber ? ">" : " ";
+    excerpt.push(`${marker} ${String(currentLine).padStart(gutterWidth)} | ${codeLines[currentLine - 1] ?? ""}`);
+    if (currentLine === lineNumber && columnNumber !== void 0) {
+      excerpt.push(`  ${" ".repeat(gutterWidth)} | ${" ".repeat(columnNumber - 1)}^`);
+    }
+  }
+  return excerpt.join("\n");
+}
+function readPluginSession(result) {
+  if (!isPlainObject(result) || !isPlainObject(result.plugin)) return void 0;
+  const { id, startedAt } = result.plugin;
+  if (typeof id !== "string" || typeof startedAt !== "string") return void 0;
+  return { id, startedAt };
+}
+function isPlainObject(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 
 // src/talk_to_figma_mcp/extended-tools.ts
 var colorSchema = z3.union([
@@ -825,15 +969,25 @@ var EXTENDED_TOOL_DEFINITIONS = [
   },
   {
     name: "execute_plugin_code",
-    description: "Run JavaScript inside the Figma plugin as the body of an async function with `figma` in scope, and return its JSON-serializable result. Use only when no dedicated tool fits; it can change or delete anything in the open file",
+    description: [
+      "Run JavaScript inside the Figma plugin as the body of an async function and return { result, plugin }. Use only when no dedicated tool fits; it can change or delete anything in the open file.",
+      "In scope: `figma`, `args` (the args parameter plus any argsFiles) and `state`, an object kept between calls.",
+      'The plugin runs with documentAccess "dynamic-page": sync getters such as instance.mainComponent, figma.getNodeById and figma.getStyleById throw, so use the async forms (getMainComponentAsync, getNodeByIdAsync, getStyleByIdAsync, figma.setCurrentPageAsync, page.loadAsync before reading another page).',
+      "`state` and anything put on globalThis last until the plugin is closed or reloaded; plugin.restartedSinceLastCall in the result says whether that happened since the previous call.",
+      "Syntax errors are reported with line and column before anything runs. A runtime error lists the nodes, styles, variables and collections created through figma.create* and figma.variables.create* before it; with rollback: true they are removed, except a created node that existing nodes were moved into. Clones, instances and edits to existing nodes are not tracked and never undone."
+    ].join(" "),
     parameters: {
-      code: z3.string().describe('Function body, e.g. "return figma.currentPage.selection.map(n => n.name);"')
+      code: z3.string().describe('Function body, e.g. "return figma.currentPage.selection.map(n => n.name);"'),
+      args: z3.unknown().optional().describe("JSON value passed to the code as `args`; use it for data instead of inlining it in code"),
+      argsFiles: z3.record(z3.string()).optional().describe("Map of names to absolute file paths the server reads into args[name]; .json files are parsed, others passed as text. Files must be under the server working directory or the temp folder, unless TALK_TO_FIGMA_ARGS_ROOTS lists others"),
+      rollback: z3.boolean().optional().describe("On a runtime error, remove the nodes, styles and variables the code created")
     },
     timeoutMs: 12e4
   }
 ];
 function registerExtendedTools(server2, sendCommandToFigma2) {
-  const registry = new CatalogToolRegistry(server2, sendCommandToFigma2);
+  const hooksByCommand = /* @__PURE__ */ new Map([["execute_plugin_code", createExecutePluginCodeHooks()]]);
+  const registry = new CatalogToolRegistry(server2, sendCommandToFigma2, hooksByCommand);
   registry.registerDefinitions(EXTENDED_TOOL_DEFINITIONS);
   return registry;
 }
@@ -3060,6 +3214,15 @@ function connectToFigma(port = 3055) {
   ws.on("message", (data) => {
     try {
       const json = JSON.parse(data);
+      if (json.type === "channels") {
+        const request = json.id ? pendingRequests.get(json.id) : void 0;
+        if (request) {
+          clearTimeout(request.timeout);
+          pendingRequests.delete(json.id);
+          request.resolve(json.channels);
+        }
+        return;
+      }
       if (json.type === "progress_update") {
         const progressData = json.message.data;
         const requestId = json.id || "";
@@ -3119,6 +3282,41 @@ function connectToFigma(port = 3055) {
     logger.info("Attempting to reconnect in 2 seconds...");
     setTimeout(() => connectToFigma(port), 2e3);
   });
+}
+function listRelayChannels(timeoutMs = 5e3) {
+  return new Promise((resolve, reject) => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      connectToFigma();
+      reject(new Error("Not connected to the relay. Attempting to connect..."));
+      return;
+    }
+    const id = uuidv4();
+    const timeout = setTimeout(() => {
+      pendingRequests.delete(id);
+      reject(new Error("The relay did not answer; it may predate channel listing, so restart it with `bun socket`"));
+    }, timeoutMs);
+    pendingRequests.set(id, {
+      resolve: (channels) => resolve(Array.isArray(channels) ? channels.filter(isRelayChannel) : []),
+      reject,
+      timeout,
+      lastActivity: Date.now()
+    });
+    ws.send(JSON.stringify({ id, type: "list_channels" }));
+  });
+}
+function isRelayChannel(value) {
+  return typeof value === "object" && value !== null && "name" in value && typeof value.name === "string" && "clients" in value && typeof value.clients === "number" && "hasFigmaPlugin" in value && typeof value.hasFigmaPlugin === "boolean";
+}
+function describeRelayChannels(channels) {
+  if (channels.length === 0) {
+    return "No channels are open. Run the Talk to Figma plugin in Figma, then call join_channel with the channel it shows.";
+  }
+  const lines = channels.map(
+    (channel) => `- ${channel.name}: ${channel.clients} client(s)${channel.hasFigmaPlugin ? ", Figma plugin connected" : ""}` + (channel.name === currentChannel ? " (joined)" : "")
+  );
+  return `Open channels:
+${lines.join("\n")}
+Call join_channel with one of these names.`;
 }
 async function joinChannel(channelName) {
   if (!ws || ws.readyState !== WebSocket.OPEN) {
@@ -3226,7 +3424,7 @@ server.tool(
       }
       let base64Data;
       if (imagePath) {
-        base64Data = (await readFile(imagePath)).toString("base64");
+        base64Data = (await readFile2(imagePath)).toString("base64");
       } else if (imageUrl) {
         const response = await fetch(imageUrl);
         if (!response.ok) {
@@ -3381,25 +3579,15 @@ server.tool(
 );
 server.tool(
   "join_channel",
-  "Join a specific channel to communicate with Figma",
+  "Join a specific channel to communicate with Figma. Call it without a channel to list the open channels and which have the Figma plugin in them.",
   {
     channel: z4.string().describe("The name of the channel to join").default("")
   },
   async ({ channel }) => {
     try {
       if (!channel) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: "Please provide a channel name to join:"
-            }
-          ],
-          followUp: {
-            tool: "join_channel",
-            description: "Join the specified channel"
-          }
-        };
+        const channels = await listRelayChannels();
+        return { content: [{ type: "text", text: describeRelayChannels(channels) }] };
       }
       await joinChannel(channel);
       return {

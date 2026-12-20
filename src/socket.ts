@@ -4,6 +4,8 @@ import { Server, ServerWebSocket } from "bun";
 
 // Store clients by channel
 const channels = new Map<string, Set<ServerWebSocket<any>>>();
+// Sockets that joined as the Figma plugin, so a channel listing can say which channels have one.
+const pluginSockets = new WeakSet<ServerWebSocket<any>>();
 
 function handleConnection(ws: ServerWebSocket<any>) {
   // Don't add to clients immediately - wait for channel join
@@ -87,6 +89,18 @@ const server = Bun.serve({
         }
         console.log(`Full message:`, JSON.stringify(data, null, 2));
 
+        if (data.type === "list_channels") {
+          const openChannels = [...channels.entries()]
+            .filter(([, clients]) => clients.size > 0)
+            .map(([name, clients]) => ({
+              name,
+              clients: clients.size,
+              hasFigmaPlugin: [...clients].some((client) => pluginSockets.has(client)),
+            }));
+          ws.send(JSON.stringify({ type: "channels", id: data.id, channels: openChannels }));
+          return;
+        }
+
         if (data.type === "join") {
           const channelName = data.channel;
           if (!channelName || typeof channelName !== "string") {
@@ -105,6 +119,7 @@ const server = Bun.serve({
           // Add client to channel
           const channelClients = channels.get(channelName)!;
           channelClients.add(ws);
+          if (data.role === "figma-plugin") pluginSockets.add(ws);
 
           console.log(`\n✓ Client joined channel "${channelName}" (${channelClients.size} total clients)`);
 
