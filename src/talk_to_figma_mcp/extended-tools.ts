@@ -1,19 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-
-/** Sends one command to the Figma plugin and resolves with its result. */
-export type SendCommandToFigma = (
-	command: ExtendedFigmaCommand,
-	params: Record<string, unknown>,
-	timeoutMs?: number,
-) => Promise<unknown>;
-
-type ExtendedToolDefinition = {
-	readonly name: string;
-	readonly description: string;
-	readonly parameters: z.ZodRawShape;
-	readonly timeoutMs?: number;
-};
+import { CatalogToolRegistry, type SendCatalogCommand } from './catalog-tool-registry.js';
+import type { CommandDefinition } from './command-catalog.js';
 
 const colorSchema = z
 	.union([
@@ -162,7 +150,8 @@ const variableValueSchema = z
 
 const componentPropertyValueSchema = z.union([z.string(), z.boolean()]);
 
-const EXTENDED_TOOL_DEFINITIONS = [
+/** The fork's tools: the source for both the server's tools and the plugin's command catalog. */
+export const EXTENDED_TOOL_DEFINITIONS = [
 	{
 		name: 'create_ellipse',
 		description: 'Create an ellipse, optionally as an arc or ring via arcData (angles in radians)',
@@ -599,36 +588,20 @@ const EXTENDED_TOOL_DEFINITIONS = [
 		},
 		timeoutMs: 120_000,
 	},
-] as const satisfies readonly ExtendedToolDefinition[];
+] as const satisfies readonly CommandDefinition[];
 
 export type ExtendedFigmaCommand = (typeof EXTENDED_TOOL_DEFINITIONS)[number]['name'];
 
 /**
  * Registers the fork's extra Figma tools. Each tool forwards its validated
  * arguments to the plugin command of the same name and returns the result as JSON.
+ * The returned registry keeps the tools in step with the catalog the plugin announces.
  *
  * @param server MCP server to register the tools on.
  * @param sendCommandToFigma Transport to the Figma plugin.
  */
-export function registerExtendedTools(server: McpServer, sendCommandToFigma: SendCommandToFigma): void {
-	for (const definition of EXTENDED_TOOL_DEFINITIONS) {
-		registerExtendedTool(server, sendCommandToFigma, definition);
-	}
-}
-
-function registerExtendedTool(
-	server: McpServer,
-	sendCommandToFigma: SendCommandToFigma,
-	definition: (typeof EXTENDED_TOOL_DEFINITIONS)[number],
-): void {
-	const timeoutMs = 'timeoutMs' in definition ? definition.timeoutMs : undefined;
-	server.tool(definition.name, definition.description, definition.parameters, async (toolArguments: Record<string, unknown>) => {
-		try {
-			const result = await sendCommandToFigma(definition.name, toolArguments, timeoutMs);
-			return { content: [{ type: 'text' as const, text: JSON.stringify(result, null, 2) ?? 'null' }] };
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			return { content: [{ type: 'text' as const, text: `Error in ${definition.name}: ${message}` }], isError: true };
-		}
-	});
+export function registerExtendedTools(server: McpServer, sendCommandToFigma: SendCatalogCommand): CatalogToolRegistry {
+	const registry = new CatalogToolRegistry(server, sendCommandToFigma);
+	registry.registerDefinitions(EXTENDED_TOOL_DEFINITIONS);
+	return registry;
 }

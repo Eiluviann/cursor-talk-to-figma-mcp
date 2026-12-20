@@ -3,95 +3,375 @@
 // src/talk_to_figma_mcp/server.ts
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { z as z2 } from "zod";
+import { z as z4 } from "zod";
 import WebSocket from "ws";
 import { v4 as uuidv4 } from "uuid";
 import { readFile } from "fs/promises";
 
 // src/talk_to_figma_mcp/extended-tools.ts
+import { z as z3 } from "zod";
+
+// src/talk_to_figma_mcp/command-catalog.ts
 import { z } from "zod";
-var colorSchema = z.union([
-  z.string(),
-  z.object({
-    r: z.number().min(0).max(1),
-    g: z.number().min(0).max(1),
-    b: z.number().min(0).max(1),
-    a: z.number().min(0).max(1).optional()
+import { zodToJsonSchema } from "zod-to-json-schema";
+var COMMAND_CATALOG_MESSAGE_TYPE = "command_catalog";
+var DESCRIBE_COMMANDS_COMMAND = "describe_commands";
+var TOOL_NAME_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
+var MAX_CATALOG_ENTRIES = 200;
+var MAX_DESCRIPTION_LENGTH = 2e3;
+var MAX_INPUT_SCHEMA_LENGTH = 2e4;
+var RESERVED_COMMAND_NAMES = /* @__PURE__ */ new Set(["join", DESCRIBE_COMMANDS_COMMAND]);
+function buildCommandCatalogEntry(definition) {
+  const inputSchema = zodToJsonSchema(z.object(definition.parameters), { $refStrategy: "none", target: "jsonSchema7" });
+  const { $schema: _schemaUri, ...schemaWithoutUri } = inputSchema;
+  return {
+    name: definition.name,
+    description: definition.description,
+    inputSchema: schemaWithoutUri,
+    ...definition.timeoutMs === void 0 ? {} : { timeoutMs: definition.timeoutMs }
+  };
+}
+function parseCommandCatalog(candidate) {
+  if (!Array.isArray(candidate)) return { ok: false, error: new Error("Catalog must be an array of commands") };
+  if (candidate.length === 0) return { ok: false, error: new Error("Catalog is empty") };
+  if (candidate.length > MAX_CATALOG_ENTRIES) {
+    return { ok: false, error: new Error(`Catalog has more than ${MAX_CATALOG_ENTRIES} commands`) };
+  }
+  const entries = [];
+  for (const [index, item] of candidate.entries()) {
+    const parsedEntry = parseCommandCatalogEntry(item);
+    if (parsedEntry.ok === false) return { ok: false, error: new Error(`Catalog entry ${index}: ${parsedEntry.error.message}`) };
+    entries.push(parsedEntry.value);
+  }
+  const duplicateName = findDuplicateName(entries);
+  if (duplicateName !== void 0) return { ok: false, error: new Error(`Catalog lists "${duplicateName}" twice`) };
+  return { ok: true, value: entries };
+}
+function getCommandCatalogEntrySignature(entry) {
+  return stableStringify([entry.description, entry.inputSchema, entry.timeoutMs ?? null]);
+}
+function parseCommandCatalogEntry(item) {
+  if (!isRecord(item)) return { ok: false, error: new Error("must be an object") };
+  const { name, description, inputSchema, timeoutMs } = item;
+  if (typeof name !== "string" || !TOOL_NAME_PATTERN.test(name)) {
+    return { ok: false, error: new Error('name must be 1 to 64 letters, digits, "_" or "-"') };
+  }
+  if (RESERVED_COMMAND_NAMES.has(name)) return { ok: false, error: new Error(`${name} is reserved`) };
+  if (typeof description !== "string" || description.length > MAX_DESCRIPTION_LENGTH) {
+    return { ok: false, error: new Error(`${name}: description must be a string of at most ${MAX_DESCRIPTION_LENGTH} characters`) };
+  }
+  if (!isRecord(inputSchema) || inputSchema.type !== "object") {
+    return { ok: false, error: new Error(`${name}: inputSchema must be an object schema`) };
+  }
+  if (JSON.stringify(inputSchema).length > MAX_INPUT_SCHEMA_LENGTH) {
+    return { ok: false, error: new Error(`${name}: inputSchema is larger than ${MAX_INPUT_SCHEMA_LENGTH} characters`) };
+  }
+  if (timeoutMs === void 0) return { ok: true, value: { name, description, inputSchema } };
+  if (!isPositiveFiniteNumber(timeoutMs)) {
+    return { ok: false, error: new Error(`${name}: timeoutMs must be a positive number`) };
+  }
+  return { ok: true, value: { name, description, inputSchema, timeoutMs } };
+}
+function findDuplicateName(entries) {
+  const seenNames = /* @__PURE__ */ new Set();
+  for (const { name } of entries) {
+    if (seenNames.has(name)) return name;
+    seenNames.add(name);
+  }
+  return void 0;
+}
+function stableStringify(value) {
+  return JSON.stringify(value, (_key, nested) => isRecord(nested) ? sortKeys(nested) : nested);
+}
+function sortKeys(record) {
+  return Object.fromEntries(Object.entries(record).sort(([left], [right]) => left.localeCompare(right)));
+}
+function isPositiveFiniteNumber(value) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+function isRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+// src/talk_to_figma_mcp/json-schema-to-zod.ts
+import { z as z2 } from "zod";
+function convertJsonSchemaToZod(schema) {
+  if (!isRecord2(schema)) return z2.unknown();
+  return withDescription(convertUndescribedSchema(schema), schema);
+}
+function convertObjectSchemaToShape(schema) {
+  const properties = isRecord2(schema.properties) ? schema.properties : {};
+  const requiredNames = new Set(readStringArray(schema.required));
+  return Object.fromEntries(
+    Object.entries(properties).map(([propertyName, propertySchema]) => {
+      const propertyZodSchema = convertJsonSchemaToZod(propertySchema);
+      return [propertyName, requiredNames.has(propertyName) ? propertyZodSchema : propertyZodSchema.optional()];
+    })
+  );
+}
+function convertUndescribedSchema(schema) {
+  if (Array.isArray(schema.anyOf)) return createUnion(schema.anyOf.map(convertJsonSchemaToZod));
+  if ("const" in schema) return convertConst(schema.const);
+  if (Array.isArray(schema.enum)) return convertEnum(schema.enum);
+  if (Array.isArray(schema.type)) {
+    return createUnion(schema.type.map((typeName) => convertTypedSchema(typeName, schema)));
+  }
+  return convertTypedSchema(schema.type, schema);
+}
+function convertTypedSchema(typeName, schema) {
+  switch (typeName) {
+    case "string":
+      return convertStringSchema(schema);
+    case "number":
+      return applyNumberBounds(z2.number(), schema);
+    case "integer":
+      return applyNumberBounds(z2.number().int(), schema);
+    case "boolean":
+      return z2.boolean();
+    case "null":
+      return z2.null();
+    case "array":
+      return convertArraySchema(schema);
+    case "object":
+      return convertObjectSchema(schema);
+    default:
+      return z2.unknown();
+  }
+}
+function convertStringSchema(schema) {
+  const withMinimumLength = isFiniteNumber(schema.minLength) ? z2.string().min(schema.minLength) : z2.string();
+  return isFiniteNumber(schema.maxLength) ? withMinimumLength.max(schema.maxLength) : withMinimumLength;
+}
+function applyNumberBounds(numberSchema, schema) {
+  const bounds = [
+    [schema.minimum, (bounded, limit) => bounded.gte(limit)],
+    [schema.maximum, (bounded, limit) => bounded.lte(limit)],
+    [schema.exclusiveMinimum, (bounded, limit) => bounded.gt(limit)],
+    [schema.exclusiveMaximum, (bounded, limit) => bounded.lt(limit)]
+  ];
+  return bounds.reduce(
+    (bounded, [limit, applyBound]) => isFiniteNumber(limit) ? applyBound(bounded, limit) : bounded,
+    numberSchema
+  );
+}
+function convertArraySchema(schema) {
+  const arraySchema = z2.array(convertJsonSchemaToZod(schema.items));
+  const withMinimumItems = isFiniteNumber(schema.minItems) ? arraySchema.min(schema.minItems) : arraySchema;
+  return isFiniteNumber(schema.maxItems) ? withMinimumItems.max(schema.maxItems) : withMinimumItems;
+}
+function convertObjectSchema(schema) {
+  const hasProperties = isRecord2(schema.properties);
+  const additionalPropertiesSchema = isRecord2(schema.additionalProperties) ? schema.additionalProperties : void 0;
+  if (!hasProperties && additionalPropertiesSchema !== void 0) {
+    return z2.record(convertJsonSchemaToZod(additionalPropertiesSchema));
+  }
+  const objectSchema = z2.object(convertObjectSchemaToShape(schema));
+  if (schema.additionalProperties === true) return objectSchema.passthrough();
+  return additionalPropertiesSchema === void 0 ? objectSchema : objectSchema.catchall(convertJsonSchemaToZod(additionalPropertiesSchema));
+}
+function convertConst(value) {
+  return isLiteralValue(value) ? z2.literal(value) : z2.unknown();
+}
+function convertEnum(values) {
+  const stringValues = values.filter((value) => typeof value === "string");
+  const [firstString, ...otherStrings] = stringValues;
+  if (firstString !== void 0 && stringValues.length === values.length) return z2.enum([firstString, ...otherStrings]);
+  return createUnion(values.map(convertConst));
+}
+function createUnion(options) {
+  const [firstOption, secondOption, ...otherOptions] = options;
+  if (firstOption === void 0) return z2.never();
+  if (secondOption === void 0) return firstOption;
+  return z2.union([firstOption, secondOption, ...otherOptions]);
+}
+function withDescription(zodSchema, schema) {
+  return typeof schema.description === "string" ? zodSchema.describe(schema.description) : zodSchema;
+}
+function readStringArray(value) {
+  return Array.isArray(value) ? value.filter((item) => typeof item === "string") : [];
+}
+function isLiteralValue(value) {
+  return value === null || ["string", "number", "boolean"].includes(typeof value);
+}
+function isFiniteNumber(value) {
+  return typeof value === "number" && Number.isFinite(value);
+}
+function isRecord2(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+// src/talk_to_figma_mcp/catalog-tool-registry.ts
+var CatalogToolRegistry = class {
+  #server;
+  #sendCommand;
+  #toolsByName = /* @__PURE__ */ new Map();
+  constructor(server2, sendCommand) {
+    this.#server = server2;
+    this.#sendCommand = sendCommand;
+  }
+  get toolNames() {
+    return [...this.#toolsByName.keys()];
+  }
+  /**
+   * Registers tools from zod definitions, the form bundled with the server.
+   *
+   * @throws When a definition's name is already registered on the server.
+   */
+  registerDefinitions(definitions) {
+    for (const definition of definitions) {
+      const registeredTool = this.#server.tool(
+        definition.name,
+        definition.description,
+        definition.parameters,
+        this.#createHandler(definition.name, definition.timeoutMs)
+      );
+      const signature = getCommandCatalogEntrySignature(buildCommandCatalogEntry(definition));
+      this.#toolsByName.set(definition.name, { registeredTool, signature });
+    }
+  }
+  /**
+   * Makes the registered tools match a catalog: adds new commands, updates changed
+   * ones and removes those the catalog no longer lists. The SDK notifies the client
+   * of each change with `notifications/tools/list_changed`.
+   */
+  applyCatalog(entries) {
+    const added = [];
+    const updated = [];
+    const skipped = [];
+    for (const entry of entries) {
+      const outcome = this.#applyEntry(entry);
+      if (outcome === "added") added.push(entry.name);
+      if (outcome === "updated") updated.push(entry.name);
+      if (outcome === "skipped") skipped.push(entry.name);
+    }
+    const announcedNames = new Set(entries.map((entry) => entry.name));
+    const removed = this.toolNames.filter((toolName) => !announcedNames.has(toolName));
+    for (const toolName of removed) this.#removeTool(toolName);
+    return { added, updated, removed, skipped };
+  }
+  #applyEntry(entry) {
+    const signature = getCommandCatalogEntrySignature(entry);
+    const existingTool = this.#toolsByName.get(entry.name);
+    if (existingTool?.signature === signature) return "unchanged";
+    const parameters = convertObjectSchemaToShape(entry.inputSchema);
+    const handler = this.#createHandler(entry.name, entry.timeoutMs);
+    if (existingTool !== void 0) {
+      existingTool.registeredTool.update({ description: entry.description, paramsSchema: parameters, callback: handler });
+      this.#toolsByName.set(entry.name, { registeredTool: existingTool.registeredTool, signature });
+      return "updated";
+    }
+    const registeredTool = this.#tryRegisterTool(entry.name, entry.description, parameters, handler);
+    if (registeredTool === void 0) return "skipped";
+    this.#toolsByName.set(entry.name, { registeredTool, signature });
+    return "added";
+  }
+  #tryRegisterTool(toolName, description, parameters, handler) {
+    try {
+      return this.#server.tool(toolName, description, parameters, handler);
+    } catch {
+      return void 0;
+    }
+  }
+  #removeTool(toolName) {
+    this.#toolsByName.get(toolName)?.registeredTool.remove();
+    this.#toolsByName.delete(toolName);
+  }
+  #createHandler(commandName, timeoutMs) {
+    return async (toolArguments) => {
+      try {
+        const result = await this.#sendCommand(commandName, toolArguments, timeoutMs);
+        return { content: [{ type: "text", text: JSON.stringify(result, null, 2) ?? "null" }] };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return { content: [{ type: "text", text: `Error in ${commandName}: ${message}` }], isError: true };
+      }
+    };
+  }
+};
+
+// src/talk_to_figma_mcp/extended-tools.ts
+var colorSchema = z3.union([
+  z3.string(),
+  z3.object({
+    r: z3.number().min(0).max(1),
+    g: z3.number().min(0).max(1),
+    b: z3.number().min(0).max(1),
+    a: z3.number().min(0).max(1).optional()
   })
 ]).describe('Hex like "#1E90FF" or "#1E90FF80", or { r, g, b, a } with channels from 0 to 1');
-var nodeIdSchema = z.string().describe('Figma node ID, e.g. "12:34"');
-var nodeIdsSchema = z.array(z.string()).min(1).describe("Figma node IDs");
-var optionalParentIdSchema = z.string().optional().describe("Parent node ID; defaults to the current page");
+var nodeIdSchema = z3.string().describe('Figma node ID, e.g. "12:34"');
+var nodeIdsSchema = z3.array(z3.string()).min(1).describe("Figma node IDs");
+var optionalParentIdSchema = z3.string().optional().describe("Parent node ID; defaults to the current page");
 var placementShape = {
-  x: z.number().optional().describe("X position relative to the parent"),
-  y: z.number().optional().describe("Y position relative to the parent"),
-  width: z.number().positive().optional(),
-  height: z.number().positive().optional(),
-  name: z.string().optional(),
+  x: z3.number().optional().describe("X position relative to the parent"),
+  y: z3.number().optional().describe("Y position relative to the parent"),
+  width: z3.number().positive().optional(),
+  height: z3.number().positive().optional(),
+  name: z3.string().optional(),
   parentId: optionalParentIdSchema,
   fillColor: colorSchema.optional()
 };
-var gradientStopSchema = z.object({
-  position: z.number().min(0).max(1),
+var gradientStopSchema = z3.object({
+  position: z3.number().min(0).max(1),
   color: colorSchema
 });
-var paintSchema = z.discriminatedUnion("type", [
-  z.object({
-    type: z.literal("SOLID"),
+var paintSchema = z3.discriminatedUnion("type", [
+  z3.object({
+    type: z3.literal("SOLID"),
     color: colorSchema,
-    opacity: z.number().min(0).max(1).optional(),
-    visible: z.boolean().optional()
+    opacity: z3.number().min(0).max(1).optional(),
+    visible: z3.boolean().optional()
   }),
-  z.object({
-    type: z.enum(["GRADIENT_LINEAR", "GRADIENT_RADIAL", "GRADIENT_ANGULAR", "GRADIENT_DIAMOND"]),
-    stops: z.array(gradientStopSchema).min(2),
-    angle: z.number().optional().describe("Degrees; 0 runs left to right, 90 top to bottom"),
-    opacity: z.number().min(0).max(1).optional()
+  z3.object({
+    type: z3.enum(["GRADIENT_LINEAR", "GRADIENT_RADIAL", "GRADIENT_ANGULAR", "GRADIENT_DIAMOND"]),
+    stops: z3.array(gradientStopSchema).min(2),
+    angle: z3.number().optional().describe("Degrees; 0 runs left to right, 90 top to bottom"),
+    opacity: z3.number().min(0).max(1).optional()
   }),
-  z.object({
-    type: z.literal("IMAGE"),
-    imageHash: z.string().describe("Hash of an image already in the file, e.g. from set_image_fill"),
-    scaleMode: z.enum(["FILL", "FIT", "CROP", "TILE"]).optional(),
-    opacity: z.number().min(0).max(1).optional()
+  z3.object({
+    type: z3.literal("IMAGE"),
+    imageHash: z3.string().describe("Hash of an image already in the file, e.g. from set_image_fill"),
+    scaleMode: z3.enum(["FILL", "FIT", "CROP", "TILE"]).optional(),
+    opacity: z3.number().min(0).max(1).optional()
   })
 ]);
-var effectSchema = z.object({
-  type: z.enum(["DROP_SHADOW", "INNER_SHADOW", "LAYER_BLUR", "BACKGROUND_BLUR"]),
+var effectSchema = z3.object({
+  type: z3.enum(["DROP_SHADOW", "INNER_SHADOW", "LAYER_BLUR", "BACKGROUND_BLUR"]),
   color: colorSchema.optional().describe('Shadows only; default "#00000040"'),
-  offset: z.object({ x: z.number(), y: z.number() }).optional().describe("Shadows only; default { x: 0, y: 4 }"),
-  radius: z.number().min(0).optional().describe("Blur radius; default 8"),
-  spread: z.number().optional().describe("Shadows only"),
-  visible: z.boolean().optional(),
-  blendMode: z.string().optional(),
-  showShadowBehindNode: z.boolean().optional()
+  offset: z3.object({ x: z3.number(), y: z3.number() }).optional().describe("Shadows only; default { x: 0, y: 4 }"),
+  radius: z3.number().min(0).optional().describe("Blur radius; default 8"),
+  spread: z3.number().optional().describe("Shadows only"),
+  visible: z3.boolean().optional(),
+  blendMode: z3.string().optional(),
+  showShadowBehindNode: z3.boolean().optional()
 });
-var lineHeightSchema = z.union([
-  z.literal("AUTO"),
-  z.number(),
-  z.object({ unit: z.enum(["PIXELS", "PERCENT"]), value: z.number() })
+var lineHeightSchema = z3.union([
+  z3.literal("AUTO"),
+  z3.number(),
+  z3.object({ unit: z3.enum(["PIXELS", "PERCENT"]), value: z3.number() })
 ]).describe('"AUTO", pixels as a number, or { unit, value }');
-var letterSpacingSchema = z.union([z.number(), z.object({ unit: z.enum(["PIXELS", "PERCENT"]), value: z.number() })]).describe("Pixels as a number, or { unit, value }");
+var letterSpacingSchema = z3.union([z3.number(), z3.object({ unit: z3.enum(["PIXELS", "PERCENT"]), value: z3.number() })]).describe("Pixels as a number, or { unit, value }");
 var textStyleShape = {
-  fontFamily: z.string().optional(),
-  fontStyle: z.string().optional().describe('e.g. "Regular", "Bold", "Semi Bold"'),
-  fontSize: z.number().positive().optional(),
+  fontFamily: z3.string().optional(),
+  fontStyle: z3.string().optional().describe('e.g. "Regular", "Bold", "Semi Bold"'),
+  fontSize: z3.number().positive().optional(),
   lineHeight: lineHeightSchema.optional(),
   letterSpacing: letterSpacingSchema.optional(),
-  textCase: z.enum(["ORIGINAL", "UPPER", "LOWER", "TITLE", "SMALL_CAPS", "SMALL_CAPS_FORCED"]).optional(),
-  textDecoration: z.enum(["NONE", "UNDERLINE", "STRIKETHROUGH"]).optional()
+  textCase: z3.enum(["ORIGINAL", "UPPER", "LOWER", "TITLE", "SMALL_CAPS", "SMALL_CAPS_FORCED"]).optional(),
+  textDecoration: z3.enum(["NONE", "UNDERLINE", "STRIKETHROUGH"]).optional()
 };
-var layoutGridSchema = z.object({
-  pattern: z.enum(["COLUMNS", "ROWS", "GRID"]),
-  count: z.number().int().positive().optional(),
-  gutterSize: z.number().min(0).optional(),
-  offset: z.number().min(0).optional(),
-  sectionSize: z.number().positive().optional(),
-  alignment: z.enum(["MIN", "MAX", "STRETCH", "CENTER"]).optional(),
+var layoutGridSchema = z3.object({
+  pattern: z3.enum(["COLUMNS", "ROWS", "GRID"]),
+  count: z3.number().int().positive().optional(),
+  gutterSize: z3.number().min(0).optional(),
+  offset: z3.number().min(0).optional(),
+  sectionSize: z3.number().positive().optional(),
+  alignment: z3.enum(["MIN", "MAX", "STRETCH", "CENTER"]).optional(),
   color: colorSchema.optional(),
-  visible: z.boolean().optional()
+  visible: z3.boolean().optional()
 });
-var reactionSchema = z.object({
-  trigger: z.enum([
+var reactionSchema = z3.object({
+  trigger: z3.enum([
     "ON_CLICK",
     "ON_HOVER",
     "ON_PRESS",
@@ -102,12 +382,12 @@ var reactionSchema = z.object({
     "MOUSE_UP",
     "MOUSE_DOWN"
   ]),
-  delayMs: z.number().min(0).optional().describe("Timeout for AFTER_TIMEOUT, delay for MOUSE_* triggers"),
-  action: z.enum(["navigate", "swap", "overlay", "scroll_to", "change_to", "back", "close", "url"]),
-  destinationId: z.string().optional().describe("Target frame or variant for navigate/swap/overlay/scroll_to/change_to"),
-  url: z.string().optional(),
-  transition: z.object({
-    type: z.enum([
+  delayMs: z3.number().min(0).optional().describe("Timeout for AFTER_TIMEOUT, delay for MOUSE_* triggers"),
+  action: z3.enum(["navigate", "swap", "overlay", "scroll_to", "change_to", "back", "close", "url"]),
+  destinationId: z3.string().optional().describe("Target frame or variant for navigate/swap/overlay/scroll_to/change_to"),
+  url: z3.string().optional(),
+  transition: z3.object({
+    type: z3.enum([
       "INSTANT",
       "DISSOLVE",
       "SMART_ANIMATE",
@@ -118,58 +398,58 @@ var reactionSchema = z.object({
       "SLIDE_IN",
       "SLIDE_OUT"
     ]),
-    durationMs: z.number().min(0).optional(),
-    easing: z.enum(["LINEAR", "EASE_IN", "EASE_OUT", "EASE_IN_AND_OUT", "GENTLE", "QUICK", "BOUNCY", "SLOW"]).optional(),
-    direction: z.enum(["LEFT", "RIGHT", "TOP", "BOTTOM"]).optional(),
-    matchLayers: z.boolean().optional()
+    durationMs: z3.number().min(0).optional(),
+    easing: z3.enum(["LINEAR", "EASE_IN", "EASE_OUT", "EASE_IN_AND_OUT", "GENTLE", "QUICK", "BOUNCY", "SLOW"]).optional(),
+    direction: z3.enum(["LEFT", "RIGHT", "TOP", "BOTTOM"]).optional(),
+    matchLayers: z3.boolean().optional()
   }).optional()
 });
-var variableValueSchema = z.union([
-  z.number(),
-  z.boolean(),
-  z.string(),
+var variableValueSchema = z3.union([
+  z3.number(),
+  z3.boolean(),
+  z3.string(),
   colorSchema,
-  z.object({ aliasVariableId: z.string() })
+  z3.object({ aliasVariableId: z3.string() })
 ]).describe("Number, boolean, string, a color for COLOR variables, or { aliasVariableId } to point at another variable");
-var componentPropertyValueSchema = z.union([z.string(), z.boolean()]);
+var componentPropertyValueSchema = z3.union([z3.string(), z3.boolean()]);
 var EXTENDED_TOOL_DEFINITIONS = [
   {
     name: "create_ellipse",
     description: "Create an ellipse, optionally as an arc or ring via arcData (angles in radians)",
     parameters: {
       ...placementShape,
-      arcData: z.object({
-        startingAngle: z.number().optional(),
-        endingAngle: z.number().optional(),
-        innerRadius: z.number().min(0).max(1).optional()
+      arcData: z3.object({
+        startingAngle: z3.number().optional(),
+        endingAngle: z3.number().optional(),
+        innerRadius: z3.number().min(0).max(1).optional()
       }).optional()
     }
   },
   {
     name: "create_polygon",
     description: "Create a regular polygon",
-    parameters: { ...placementShape, pointCount: z.number().int().min(3).optional() }
+    parameters: { ...placementShape, pointCount: z3.number().int().min(3).optional() }
   },
   {
     name: "create_star",
     description: "Create a star",
     parameters: {
       ...placementShape,
-      pointCount: z.number().int().min(3).optional(),
-      innerRadius: z.number().min(0).max(1).optional().describe("Inner radius as a ratio of the outer radius")
+      pointCount: z3.number().int().min(3).optional(),
+      innerRadius: z3.number().min(0).max(1).optional().describe("Inner radius as a ratio of the outer radius")
     }
   },
   {
     name: "create_line",
     description: "Create a straight line",
     parameters: {
-      x: z.number().optional(),
-      y: z.number().optional(),
-      length: z.number().positive().optional(),
-      rotation: z.number().optional().describe("Degrees, counter-clockwise"),
+      x: z3.number().optional(),
+      y: z3.number().optional(),
+      length: z3.number().positive().optional(),
+      rotation: z3.number().optional().describe("Degrees, counter-clockwise"),
       strokeColor: colorSchema.optional(),
-      strokeWeight: z.number().positive().optional(),
-      name: z.string().optional(),
+      strokeWeight: z3.number().positive().optional(),
+      name: z3.string().optional(),
       parentId: optionalParentIdSchema
     }
   },
@@ -177,10 +457,10 @@ var EXTENDED_TOOL_DEFINITIONS = [
     name: "create_node_from_svg",
     description: "Create vector layers from an SVG string (icons, logos, custom paths). Returns the wrapping frame",
     parameters: {
-      svg: z.string().describe("Complete SVG markup"),
-      x: z.number().optional(),
-      y: z.number().optional(),
-      name: z.string().optional(),
+      svg: z3.string().describe("Complete SVG markup"),
+      x: z3.number().optional(),
+      y: z3.number().optional(),
+      name: z3.string().optional(),
       parentId: optionalParentIdSchema
     }
   },
@@ -188,20 +468,20 @@ var EXTENDED_TOOL_DEFINITIONS = [
     name: "boolean_operation",
     description: "Combine shapes with a boolean operation. SUBTRACT removes the later nodes from the first",
     parameters: {
-      nodeIds: z.array(z.string()).min(2),
-      operation: z.enum(["UNION", "SUBTRACT", "INTERSECT", "EXCLUDE"]),
-      name: z.string().optional()
+      nodeIds: z3.array(z3.string()).min(2),
+      operation: z3.enum(["UNION", "SUBTRACT", "INTERSECT", "EXCLUDE"]),
+      name: z3.string().optional()
     }
   },
   {
     name: "flatten_nodes",
     description: "Flatten nodes into a single vector",
-    parameters: { nodeIds: nodeIdsSchema, name: z.string().optional() }
+    parameters: { nodeIds: nodeIdsSchema, name: z3.string().optional() }
   },
   {
     name: "group_nodes",
     description: "Group nodes that share a parent",
-    parameters: { nodeIds: nodeIdsSchema, name: z.string().optional() }
+    parameters: { nodeIds: nodeIdsSchema, name: z3.string().optional() }
   },
   {
     name: "ungroup_node",
@@ -213,8 +493,8 @@ var EXTENDED_TOOL_DEFINITIONS = [
     description: "Change a node's stacking order within its parent",
     parameters: {
       nodeId: nodeIdSchema,
-      position: z.enum(["front", "back", "forward", "backward"]).optional(),
-      index: z.number().int().min(0).optional().describe("Exact index among siblings; 0 is the back")
+      position: z3.enum(["front", "back", "forward", "backward"]).optional(),
+      index: z3.number().int().min(0).optional().describe("Exact index among siblings; 0 is the back")
     }
   },
   {
@@ -222,33 +502,33 @@ var EXTENDED_TOOL_DEFINITIONS = [
     description: "Set general node properties: visible, locked, opacity, blendMode, rotation, isMask, clipsContent, cornerSmoothing, per-corner radii, auto-layout extras (layoutWrap, counterAxisSpacing, counterAxisAlignContent, layoutPositioning, strokesIncludedInLayout, itemReverseZIndex, layoutGrow, layoutAlign), min/max sizes, x and y. Reports what applied and what failed",
     parameters: {
       nodeId: nodeIdSchema,
-      properties: z.object({
-        visible: z.boolean(),
-        locked: z.boolean(),
-        opacity: z.number().min(0).max(1),
-        blendMode: z.string(),
-        rotation: z.number(),
-        isMask: z.boolean(),
-        clipsContent: z.boolean(),
-        cornerSmoothing: z.number().min(0).max(1),
-        topLeftRadius: z.number().min(0),
-        topRightRadius: z.number().min(0),
-        bottomLeftRadius: z.number().min(0),
-        bottomRightRadius: z.number().min(0),
-        layoutWrap: z.enum(["NO_WRAP", "WRAP"]),
-        counterAxisSpacing: z.number(),
-        counterAxisAlignContent: z.enum(["AUTO", "SPACE_BETWEEN"]),
-        layoutPositioning: z.enum(["AUTO", "ABSOLUTE"]),
-        strokesIncludedInLayout: z.boolean(),
-        itemReverseZIndex: z.boolean(),
-        layoutGrow: z.number().min(0).max(1),
-        layoutAlign: z.enum(["MIN", "CENTER", "MAX", "STRETCH", "INHERIT"]),
-        minWidth: z.number().nullable(),
-        maxWidth: z.number().nullable(),
-        minHeight: z.number().nullable(),
-        maxHeight: z.number().nullable(),
-        x: z.number(),
-        y: z.number()
+      properties: z3.object({
+        visible: z3.boolean(),
+        locked: z3.boolean(),
+        opacity: z3.number().min(0).max(1),
+        blendMode: z3.string(),
+        rotation: z3.number(),
+        isMask: z3.boolean(),
+        clipsContent: z3.boolean(),
+        cornerSmoothing: z3.number().min(0).max(1),
+        topLeftRadius: z3.number().min(0),
+        topRightRadius: z3.number().min(0),
+        bottomLeftRadius: z3.number().min(0),
+        bottomRightRadius: z3.number().min(0),
+        layoutWrap: z3.enum(["NO_WRAP", "WRAP"]),
+        counterAxisSpacing: z3.number(),
+        counterAxisAlignContent: z3.enum(["AUTO", "SPACE_BETWEEN"]),
+        layoutPositioning: z3.enum(["AUTO", "ABSOLUTE"]),
+        strokesIncludedInLayout: z3.boolean(),
+        itemReverseZIndex: z3.boolean(),
+        layoutGrow: z3.number().min(0).max(1),
+        layoutAlign: z3.enum(["MIN", "CENTER", "MAX", "STRETCH", "INHERIT"]),
+        minWidth: z3.number().nullable(),
+        maxWidth: z3.number().nullable(),
+        minHeight: z3.number().nullable(),
+        maxHeight: z3.number().nullable(),
+        x: z3.number(),
+        y: z3.number()
       }).partial()
     }
   },
@@ -257,8 +537,8 @@ var EXTENDED_TOOL_DEFINITIONS = [
     description: "Set how a node resizes with its parent frame",
     parameters: {
       nodeId: nodeIdSchema,
-      horizontal: z.enum(["MIN", "CENTER", "MAX", "STRETCH", "SCALE"]).optional(),
-      vertical: z.enum(["MIN", "CENTER", "MAX", "STRETCH", "SCALE"]).optional()
+      horizontal: z3.enum(["MIN", "CENTER", "MAX", "STRETCH", "SCALE"]).optional(),
+      vertical: z3.enum(["MIN", "CENTER", "MAX", "STRETCH", "SCALE"]).optional()
     }
   },
   {
@@ -269,7 +549,7 @@ var EXTENDED_TOOL_DEFINITIONS = [
   {
     name: "create_page",
     description: "Create a page (the Starter plan limits pages per file)",
-    parameters: { name: z.string().optional(), switchTo: z.boolean().optional() }
+    parameters: { name: z3.string().optional(), switchTo: z3.boolean().optional() }
   },
   {
     name: "set_current_page",
@@ -281,14 +561,14 @@ var EXTENDED_TOOL_DEFINITIONS = [
     description: "Replace a node's fills or strokes with solid colors, gradients (linear, radial, angular, diamond) or existing images. An empty list removes them",
     parameters: {
       nodeId: nodeIdSchema,
-      paints: z.array(paintSchema),
-      target: z.enum(["fills", "strokes"]).optional()
+      paints: z3.array(paintSchema),
+      target: z3.enum(["fills", "strokes"]).optional()
     }
   },
   {
     name: "set_effects",
     description: "Replace a node's effects: drop and inner shadows, layer and background blur. An empty list removes them",
-    parameters: { nodeId: nodeIdSchema, effects: z.array(effectSchema) }
+    parameters: { nodeId: nodeIdSchema, effects: z3.array(effectSchema) }
   },
   {
     name: "set_stroke_properties",
@@ -296,16 +576,16 @@ var EXTENDED_TOOL_DEFINITIONS = [
     parameters: {
       nodeId: nodeIdSchema,
       strokeColor: colorSchema.optional(),
-      strokeWeight: z.number().min(0).optional(),
-      strokeAlign: z.enum(["INSIDE", "OUTSIDE", "CENTER"]).optional(),
-      dashPattern: z.array(z.number().min(0)).optional().describe("e.g. [4, 2]; [] for a solid line"),
-      strokeCap: z.enum(["NONE", "ROUND", "SQUARE", "ARROW_LINES", "ARROW_EQUILATERAL", "DIAMOND_FILLED", "TRIANGLE_FILLED", "CIRCLE_FILLED"]).optional(),
-      strokeJoin: z.enum(["MITER", "BEVEL", "ROUND"]).optional(),
-      strokeMiterLimit: z.number().optional(),
-      strokeTopWeight: z.number().min(0).optional(),
-      strokeRightWeight: z.number().min(0).optional(),
-      strokeBottomWeight: z.number().min(0).optional(),
-      strokeLeftWeight: z.number().min(0).optional()
+      strokeWeight: z3.number().min(0).optional(),
+      strokeAlign: z3.enum(["INSIDE", "OUTSIDE", "CENTER"]).optional(),
+      dashPattern: z3.array(z3.number().min(0)).optional().describe("e.g. [4, 2]; [] for a solid line"),
+      strokeCap: z3.enum(["NONE", "ROUND", "SQUARE", "ARROW_LINES", "ARROW_EQUILATERAL", "DIAMOND_FILLED", "TRIANGLE_FILLED", "CIRCLE_FILLED"]).optional(),
+      strokeJoin: z3.enum(["MITER", "BEVEL", "ROUND"]).optional(),
+      strokeMiterLimit: z3.number().optional(),
+      strokeTopWeight: z3.number().min(0).optional(),
+      strokeRightWeight: z3.number().min(0).optional(),
+      strokeBottomWeight: z3.number().min(0).optional(),
+      strokeLeftWeight: z3.number().min(0).optional()
     }
   },
   {
@@ -315,36 +595,36 @@ var EXTENDED_TOOL_DEFINITIONS = [
       nodeId: nodeIdSchema,
       ...textStyleShape,
       color: colorSchema.optional(),
-      start: z.number().int().min(0).optional().describe("Range start (inclusive)"),
-      end: z.number().int().min(0).optional().describe("Range end (exclusive)"),
-      textAlignHorizontal: z.enum(["LEFT", "CENTER", "RIGHT", "JUSTIFIED"]).optional(),
-      textAlignVertical: z.enum(["TOP", "CENTER", "BOTTOM"]).optional(),
-      textAutoResize: z.enum(["NONE", "WIDTH_AND_HEIGHT", "HEIGHT", "TRUNCATE"]).optional(),
-      paragraphSpacing: z.number().min(0).optional(),
-      paragraphIndent: z.number().min(0).optional(),
-      textTruncation: z.enum(["DISABLED", "ENDING"]).optional(),
-      maxLines: z.number().int().positive().nullable().optional()
+      start: z3.number().int().min(0).optional().describe("Range start (inclusive)"),
+      end: z3.number().int().min(0).optional().describe("Range end (exclusive)"),
+      textAlignHorizontal: z3.enum(["LEFT", "CENTER", "RIGHT", "JUSTIFIED"]).optional(),
+      textAlignVertical: z3.enum(["TOP", "CENTER", "BOTTOM"]).optional(),
+      textAutoResize: z3.enum(["NONE", "WIDTH_AND_HEIGHT", "HEIGHT", "TRUNCATE"]).optional(),
+      paragraphSpacing: z3.number().min(0).optional(),
+      paragraphIndent: z3.number().min(0).optional(),
+      textTruncation: z3.enum(["DISABLED", "ENDING"]).optional(),
+      maxLines: z3.number().int().positive().nullable().optional()
     }
   },
   {
     name: "get_available_fonts",
     description: "List font families and styles available in Figma, filtered by a name fragment",
     parameters: {
-      query: z.string().optional(),
-      limit: z.number().int().positive().optional()
+      query: z3.string().optional(),
+      limit: z3.number().int().positive().optional()
     }
   },
   {
     name: "set_layout_grids",
     description: "Replace a frame's layout grids (columns, rows or a square grid). An empty list removes them",
-    parameters: { nodeId: nodeIdSchema, grids: z.array(layoutGridSchema) }
+    parameters: { nodeId: nodeIdSchema, grids: z3.array(layoutGridSchema) }
   },
   {
     name: "create_component",
     description: "Turn an existing node into a component (nodeId), or create an empty component",
     parameters: {
-      nodeId: z.string().optional().describe("Node to convert; omit to create an empty component"),
-      description: z.string().optional(),
+      nodeId: z3.string().optional().describe("Node to convert; omit to create an empty component"),
+      description: z3.string().optional(),
       ...placementShape
     }
   },
@@ -352,8 +632,8 @@ var EXTENDED_TOOL_DEFINITIONS = [
     name: "combine_as_variants",
     description: 'Combine components into a component set. Name each component like "Size=Large, State=Hover" first to define variant properties',
     parameters: {
-      componentIds: z.array(z.string()).min(1),
-      name: z.string().optional(),
+      componentIds: z3.array(z3.string()).min(1),
+      name: z3.string().optional(),
       parentId: optionalParentIdSchema
     }
   },
@@ -362,10 +642,10 @@ var EXTENDED_TOOL_DEFINITIONS = [
     description: "Add a BOOLEAN, TEXT, INSTANCE_SWAP or VARIANT property to a component or component set. Returns the property key used by set_component_property_references and set_instance_properties",
     parameters: {
       componentId: nodeIdSchema,
-      name: z.string(),
-      type: z.enum(["BOOLEAN", "TEXT", "INSTANCE_SWAP", "VARIANT"]),
+      name: z3.string(),
+      type: z3.enum(["BOOLEAN", "TEXT", "INSTANCE_SWAP", "VARIANT"]),
       defaultValue: componentPropertyValueSchema.describe("For INSTANCE_SWAP, a component ID"),
-      preferredValues: z.array(z.object({ type: z.enum(["COMPONENT", "COMPONENT_SET"]), key: z.string() })).optional()
+      preferredValues: z3.array(z3.object({ type: z3.enum(["COMPONENT", "COMPONENT_SET"]), key: z3.string() })).optional()
     }
   },
   {
@@ -373,25 +653,25 @@ var EXTENDED_TOOL_DEFINITIONS = [
     description: "Rename a component property or change its default value",
     parameters: {
       componentId: nodeIdSchema,
-      propertyName: z.string().describe('Property name ("Label") or full key ("Label#12:0")'),
-      newName: z.string().optional(),
+      propertyName: z3.string().describe('Property name ("Label") or full key ("Label#12:0")'),
+      newName: z3.string().optional(),
       defaultValue: componentPropertyValueSchema.optional()
     }
   },
   {
     name: "delete_component_property",
     description: "Delete a component property",
-    parameters: { componentId: nodeIdSchema, propertyName: z.string() }
+    parameters: { componentId: nodeIdSchema, propertyName: z3.string() }
   },
   {
     name: "set_component_property_references",
     description: "Link a layer inside a component to component properties: its text (characters), visibility (visible) or swapped instance (mainComponent)",
     parameters: {
       nodeId: nodeIdSchema,
-      references: z.object({
-        characters: z.string(),
-        visible: z.string(),
-        mainComponent: z.string()
+      references: z3.object({
+        characters: z3.string(),
+        visible: z3.string(),
+        mainComponent: z3.string()
       }).partial().describe("Values are property names or keys from add_component_property")
     }
   },
@@ -400,7 +680,7 @@ var EXTENDED_TOOL_DEFINITIONS = [
     description: 'Set variants and component properties on an instance, nested instances included. Keys are property names ("Label") or full keys ("Label#1:4"); INSTANCE_SWAP values are component IDs',
     parameters: {
       instanceId: nodeIdSchema,
-      properties: z.record(componentPropertyValueSchema)
+      properties: z3.record(componentPropertyValueSchema)
     }
   },
   {
@@ -421,51 +701,51 @@ var EXTENDED_TOOL_DEFINITIONS = [
   {
     name: "get_local_variables",
     description: "List local variable collections, their modes and variables with values per mode",
-    parameters: { collectionId: z.string().optional() }
+    parameters: { collectionId: z3.string().optional() }
   },
   {
     name: "create_variable_collection",
     description: "Create a variable collection. The first mode name renames the default mode; the Starter plan may allow only one mode",
-    parameters: { name: z.string(), modes: z.array(z.string()).optional() }
+    parameters: { name: z3.string(), modes: z3.array(z3.string()).optional() }
   },
   {
     name: "add_variable_mode",
     description: "Add a mode to a variable collection (limited on the Starter plan)",
-    parameters: { collectionId: z.string(), name: z.string() }
+    parameters: { collectionId: z3.string(), name: z3.string() }
   },
   {
     name: "create_variable",
     description: "Create a variable, optionally with values keyed by mode ID or mode name",
     parameters: {
-      collectionId: z.string(),
-      name: z.string().describe('Use slashes for groups, e.g. "color/primary"'),
-      type: z.enum(["COLOR", "FLOAT", "STRING", "BOOLEAN"]),
-      values: z.record(variableValueSchema).optional(),
-      description: z.string().optional(),
-      scopes: z.array(z.string()).optional().describe('e.g. ["ALL_FILLS"], ["GAP", "WIDTH_HEIGHT"], ["CORNER_RADIUS"]')
+      collectionId: z3.string(),
+      name: z3.string().describe('Use slashes for groups, e.g. "color/primary"'),
+      type: z3.enum(["COLOR", "FLOAT", "STRING", "BOOLEAN"]),
+      values: z3.record(variableValueSchema).optional(),
+      description: z3.string().optional(),
+      scopes: z3.array(z3.string()).optional().describe('e.g. ["ALL_FILLS"], ["GAP", "WIDTH_HEIGHT"], ["CORNER_RADIUS"]')
     }
   },
   {
     name: "set_variable_value",
     description: "Set a variable's value for one mode (default mode if omitted)",
     parameters: {
-      variableId: z.string(),
-      mode: z.string().optional().describe("Mode ID or mode name"),
+      variableId: z3.string(),
+      mode: z3.string().optional().describe("Mode ID or mode name"),
       value: variableValueSchema
     }
   },
   {
     name: "delete_variable",
     description: "Delete a variable",
-    parameters: { variableId: z.string() }
+    parameters: { variableId: z3.string() }
   },
   {
     name: "bind_variable",
     description: "Bind a variable to a node field such as width, height, itemSpacing, padding*, cornerRadius, topLeftRadius, opacity, visible, strokeWeight, characters, fontSize, fontFamily, fontStyle, lineHeight, letterSpacing. Omit variableId to unbind",
     parameters: {
       nodeId: nodeIdSchema,
-      field: z.string(),
-      variableId: z.string().optional()
+      field: z3.string(),
+      variableId: z3.string().optional()
     }
   },
   {
@@ -473,9 +753,9 @@ var EXTENDED_TOOL_DEFINITIONS = [
     description: "Bind a COLOR variable to a solid fill or stroke",
     parameters: {
       nodeId: nodeIdSchema,
-      variableId: z.string(),
-      target: z.enum(["fills", "strokes"]).optional(),
-      paintIndex: z.number().int().min(0).optional()
+      variableId: z3.string(),
+      target: z3.enum(["fills", "strokes"]).optional(),
+      paintIndex: z3.number().int().min(0).optional()
     }
   },
   {
@@ -483,36 +763,36 @@ var EXTENDED_TOOL_DEFINITIONS = [
     description: "Choose which mode of a collection a frame and its children use, e.g. Dark",
     parameters: {
       nodeId: nodeIdSchema,
-      collectionId: z.string(),
-      mode: z.string().describe("Mode ID or mode name")
+      collectionId: z3.string(),
+      mode: z3.string().describe("Mode ID or mode name")
     }
   },
   {
     name: "create_paint_style",
     description: "Create a color or gradient style",
     parameters: {
-      name: z.string(),
-      paints: z.array(paintSchema).min(1),
-      description: z.string().optional()
+      name: z3.string(),
+      paints: z3.array(paintSchema).min(1),
+      description: z3.string().optional()
     }
   },
   {
     name: "create_text_style",
     description: "Create a text style (defaults to Inter Regular)",
     parameters: {
-      name: z.string(),
+      name: z3.string(),
       ...textStyleShape,
-      paragraphSpacing: z.number().min(0).optional(),
-      description: z.string().optional()
+      paragraphSpacing: z3.number().min(0).optional(),
+      description: z3.string().optional()
     }
   },
   {
     name: "create_effect_style",
     description: "Create a shadow or blur style",
     parameters: {
-      name: z.string(),
-      effects: z.array(effectSchema).min(1),
-      description: z.string().optional()
+      name: z3.string(),
+      effects: z3.array(effectSchema).min(1),
+      description: z3.string().optional()
     }
   },
   {
@@ -520,54 +800,42 @@ var EXTENDED_TOOL_DEFINITIONS = [
     description: "Apply a local style to a node as its fill, stroke, text, effect or grid style",
     parameters: {
       nodeId: nodeIdSchema,
-      styleId: z.string(),
-      target: z.enum(["fill", "stroke", "text", "effect", "grid"])
+      styleId: z3.string(),
+      target: z3.enum(["fill", "stroke", "text", "effect", "grid"])
     }
   },
   {
     name: "delete_style",
     description: "Delete a local style",
-    parameters: { styleId: z.string() }
+    parameters: { styleId: z3.string() }
   },
   {
     name: "set_reactions",
     description: "Set prototype interactions on a node, e.g. on click navigate to a frame with a smart-animate transition",
     parameters: {
       nodeId: nodeIdSchema,
-      reactions: z.array(reactionSchema),
-      append: z.boolean().optional().describe("Keep existing interactions; default replaces them")
+      reactions: z3.array(reactionSchema),
+      append: z3.boolean().optional().describe("Keep existing interactions; default replaces them")
     }
   },
   {
     name: "create_flow_starting_point",
     description: "Mark a top-level frame as a prototype flow starting point",
-    parameters: { nodeId: nodeIdSchema, name: z.string().optional() }
+    parameters: { nodeId: nodeIdSchema, name: z3.string().optional() }
   },
   {
     name: "execute_plugin_code",
     description: "Run JavaScript inside the Figma plugin as the body of an async function with `figma` in scope, and return its JSON-serializable result. Use only when no dedicated tool fits; it can change or delete anything in the open file",
     parameters: {
-      code: z.string().describe('Function body, e.g. "return figma.currentPage.selection.map(n => n.name);"')
+      code: z3.string().describe('Function body, e.g. "return figma.currentPage.selection.map(n => n.name);"')
     },
     timeoutMs: 12e4
   }
 ];
 function registerExtendedTools(server2, sendCommandToFigma2) {
-  for (const definition of EXTENDED_TOOL_DEFINITIONS) {
-    registerExtendedTool(server2, sendCommandToFigma2, definition);
-  }
-}
-function registerExtendedTool(server2, sendCommandToFigma2, definition) {
-  const timeoutMs = "timeoutMs" in definition ? definition.timeoutMs : void 0;
-  server2.tool(definition.name, definition.description, definition.parameters, async (toolArguments) => {
-    try {
-      const result = await sendCommandToFigma2(definition.name, toolArguments, timeoutMs);
-      return { content: [{ type: "text", text: JSON.stringify(result, null, 2) ?? "null" }] };
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      return { content: [{ type: "text", text: `Error in ${definition.name}: ${message}` }], isError: true };
-    }
-  });
+  const registry = new CatalogToolRegistry(server2, sendCommandToFigma2);
+  registry.registerDefinitions(EXTENDED_TOOL_DEFINITIONS);
+  return registry;
 }
 
 // src/talk_to_figma_mcp/server.ts
@@ -586,6 +854,7 @@ var logger = {
 var ws = null;
 var pendingRequests = /* @__PURE__ */ new Map();
 var currentChannel = null;
+var lastJoinedChannel = null;
 var server = new McpServer({
   name: "TalkToFigmaMCP",
   version: "1.0.0"
@@ -679,7 +948,7 @@ server.tool(
   "get_node_info",
   "Get detailed information about a specific node in Figma",
   {
-    nodeId: z2.string().describe("The ID of the node to get information about")
+    nodeId: z4.string().describe("The ID of the node to get information about")
   },
   async ({ nodeId }) => {
     try {
@@ -783,7 +1052,7 @@ server.tool(
   "get_nodes_info",
   "Get detailed information about multiple nodes in Figma",
   {
-    nodeIds: z2.array(z2.string()).describe("Array of node IDs to get information about")
+    nodeIds: z4.array(z4.string()).describe("Array of node IDs to get information about")
   },
   async ({ nodeIds }) => {
     try {
@@ -817,12 +1086,12 @@ server.tool(
   "create_rectangle",
   "Create a new rectangle in Figma",
   {
-    x: z2.number().describe("X position"),
-    y: z2.number().describe("Y position"),
-    width: z2.number().describe("Width of the rectangle"),
-    height: z2.number().describe("Height of the rectangle"),
-    name: z2.string().optional().describe("Optional name for the rectangle"),
-    parentId: z2.string().optional().describe("Optional parent node ID to append the rectangle to")
+    x: z4.number().describe("X position"),
+    y: z4.number().describe("Y position"),
+    width: z4.number().describe("Width of the rectangle"),
+    height: z4.number().describe("Height of the rectangle"),
+    name: z4.string().optional().describe("Optional name for the rectangle"),
+    parentId: z4.string().optional().describe("Optional parent node ID to append the rectangle to")
   },
   async ({ x, y, width, height, name, parentId }) => {
     try {
@@ -858,36 +1127,36 @@ server.tool(
   "create_frame",
   "Create a new frame in Figma",
   {
-    x: z2.number().describe("X position"),
-    y: z2.number().describe("Y position"),
-    width: z2.number().describe("Width of the frame"),
-    height: z2.number().describe("Height of the frame"),
-    name: z2.string().optional().describe("Optional name for the frame"),
-    parentId: z2.string().optional().describe("Optional parent node ID to append the frame to"),
-    fillColor: z2.object({
-      r: z2.number().min(0).max(1).describe("Red component (0-1)"),
-      g: z2.number().min(0).max(1).describe("Green component (0-1)"),
-      b: z2.number().min(0).max(1).describe("Blue component (0-1)"),
-      a: z2.number().min(0).max(1).optional().describe("Alpha component (0-1)")
+    x: z4.number().describe("X position"),
+    y: z4.number().describe("Y position"),
+    width: z4.number().describe("Width of the frame"),
+    height: z4.number().describe("Height of the frame"),
+    name: z4.string().optional().describe("Optional name for the frame"),
+    parentId: z4.string().optional().describe("Optional parent node ID to append the frame to"),
+    fillColor: z4.object({
+      r: z4.number().min(0).max(1).describe("Red component (0-1)"),
+      g: z4.number().min(0).max(1).describe("Green component (0-1)"),
+      b: z4.number().min(0).max(1).describe("Blue component (0-1)"),
+      a: z4.number().min(0).max(1).optional().describe("Alpha component (0-1)")
     }).optional().describe("Fill color in RGBA format"),
-    strokeColor: z2.object({
-      r: z2.number().min(0).max(1).describe("Red component (0-1)"),
-      g: z2.number().min(0).max(1).describe("Green component (0-1)"),
-      b: z2.number().min(0).max(1).describe("Blue component (0-1)"),
-      a: z2.number().min(0).max(1).optional().describe("Alpha component (0-1)")
+    strokeColor: z4.object({
+      r: z4.number().min(0).max(1).describe("Red component (0-1)"),
+      g: z4.number().min(0).max(1).describe("Green component (0-1)"),
+      b: z4.number().min(0).max(1).describe("Blue component (0-1)"),
+      a: z4.number().min(0).max(1).optional().describe("Alpha component (0-1)")
     }).optional().describe("Stroke color in RGBA format"),
-    strokeWeight: z2.number().positive().optional().describe("Stroke weight"),
-    layoutMode: z2.enum(["NONE", "HORIZONTAL", "VERTICAL"]).optional().describe("Auto-layout mode for the frame"),
-    layoutWrap: z2.enum(["NO_WRAP", "WRAP"]).optional().describe("Whether the auto-layout frame wraps its children"),
-    paddingTop: z2.number().optional().describe("Top padding for auto-layout frame"),
-    paddingRight: z2.number().optional().describe("Right padding for auto-layout frame"),
-    paddingBottom: z2.number().optional().describe("Bottom padding for auto-layout frame"),
-    paddingLeft: z2.number().optional().describe("Left padding for auto-layout frame"),
-    primaryAxisAlignItems: z2.enum(["MIN", "MAX", "CENTER", "SPACE_BETWEEN"]).optional().describe("Primary axis alignment for auto-layout frame. Note: When set to SPACE_BETWEEN, itemSpacing will be ignored as children will be evenly spaced."),
-    counterAxisAlignItems: z2.enum(["MIN", "MAX", "CENTER", "BASELINE"]).optional().describe("Counter axis alignment for auto-layout frame"),
-    layoutSizingHorizontal: z2.enum(["FIXED", "HUG", "FILL"]).optional().describe("Horizontal sizing mode for auto-layout frame"),
-    layoutSizingVertical: z2.enum(["FIXED", "HUG", "FILL"]).optional().describe("Vertical sizing mode for auto-layout frame"),
-    itemSpacing: z2.number().optional().describe("Distance between children in auto-layout frame. Note: This value will be ignored if primaryAxisAlignItems is set to SPACE_BETWEEN.")
+    strokeWeight: z4.number().positive().optional().describe("Stroke weight"),
+    layoutMode: z4.enum(["NONE", "HORIZONTAL", "VERTICAL"]).optional().describe("Auto-layout mode for the frame"),
+    layoutWrap: z4.enum(["NO_WRAP", "WRAP"]).optional().describe("Whether the auto-layout frame wraps its children"),
+    paddingTop: z4.number().optional().describe("Top padding for auto-layout frame"),
+    paddingRight: z4.number().optional().describe("Right padding for auto-layout frame"),
+    paddingBottom: z4.number().optional().describe("Bottom padding for auto-layout frame"),
+    paddingLeft: z4.number().optional().describe("Left padding for auto-layout frame"),
+    primaryAxisAlignItems: z4.enum(["MIN", "MAX", "CENTER", "SPACE_BETWEEN"]).optional().describe("Primary axis alignment for auto-layout frame. Note: When set to SPACE_BETWEEN, itemSpacing will be ignored as children will be evenly spaced."),
+    counterAxisAlignItems: z4.enum(["MIN", "MAX", "CENTER", "BASELINE"]).optional().describe("Counter axis alignment for auto-layout frame"),
+    layoutSizingHorizontal: z4.enum(["FIXED", "HUG", "FILL"]).optional().describe("Horizontal sizing mode for auto-layout frame"),
+    layoutSizingVertical: z4.enum(["FIXED", "HUG", "FILL"]).optional().describe("Vertical sizing mode for auto-layout frame"),
+    itemSpacing: z4.number().optional().describe("Distance between children in auto-layout frame. Note: This value will be ignored if primaryAxisAlignItems is set to SPACE_BETWEEN.")
   },
   async ({
     x,
@@ -959,19 +1228,19 @@ server.tool(
   "create_text",
   "Create a new text element in Figma",
   {
-    x: z2.number().describe("X position"),
-    y: z2.number().describe("Y position"),
-    text: z2.string().describe("Text content"),
-    fontSize: z2.number().optional().describe("Font size (default: 14)"),
-    fontWeight: z2.number().optional().describe("Font weight (e.g., 400 for Regular, 700 for Bold)"),
-    fontColor: z2.object({
-      r: z2.number().min(0).max(1).describe("Red component (0-1)"),
-      g: z2.number().min(0).max(1).describe("Green component (0-1)"),
-      b: z2.number().min(0).max(1).describe("Blue component (0-1)"),
-      a: z2.number().min(0).max(1).optional().describe("Alpha component (0-1)")
+    x: z4.number().describe("X position"),
+    y: z4.number().describe("Y position"),
+    text: z4.string().describe("Text content"),
+    fontSize: z4.number().optional().describe("Font size (default: 14)"),
+    fontWeight: z4.number().optional().describe("Font weight (e.g., 400 for Regular, 700 for Bold)"),
+    fontColor: z4.object({
+      r: z4.number().min(0).max(1).describe("Red component (0-1)"),
+      g: z4.number().min(0).max(1).describe("Green component (0-1)"),
+      b: z4.number().min(0).max(1).describe("Blue component (0-1)"),
+      a: z4.number().min(0).max(1).optional().describe("Alpha component (0-1)")
     }).optional().describe("Font color in RGBA format"),
-    name: z2.string().optional().describe("Semantic layer name for the text node"),
-    parentId: z2.string().optional().describe("Optional parent node ID to append the text to")
+    name: z4.string().optional().describe("Semantic layer name for the text node"),
+    parentId: z4.string().optional().describe("Optional parent node ID to append the text to")
   },
   async ({ x, y, text, fontSize, fontWeight, fontColor, name, parentId }) => {
     try {
@@ -1010,11 +1279,11 @@ server.tool(
   "set_fill_color",
   "Set the fill color of a node in Figma can be TextNode or FrameNode",
   {
-    nodeId: z2.string().describe("The ID of the node to modify"),
-    r: z2.number().min(0).max(1).describe("Red component (0-1)"),
-    g: z2.number().min(0).max(1).describe("Green component (0-1)"),
-    b: z2.number().min(0).max(1).describe("Blue component (0-1)"),
-    a: z2.number().min(0).max(1).optional().describe("Alpha component (0-1)")
+    nodeId: z4.string().describe("The ID of the node to modify"),
+    r: z4.number().min(0).max(1).describe("Red component (0-1)"),
+    g: z4.number().min(0).max(1).describe("Green component (0-1)"),
+    b: z4.number().min(0).max(1).describe("Blue component (0-1)"),
+    a: z4.number().min(0).max(1).optional().describe("Alpha component (0-1)")
   },
   async ({ nodeId, r, g, b, a }) => {
     try {
@@ -1047,12 +1316,12 @@ server.tool(
   "set_stroke_color",
   "Set the stroke color of a node in Figma",
   {
-    nodeId: z2.string().describe("The ID of the node to modify"),
-    r: z2.number().min(0).max(1).describe("Red component (0-1)"),
-    g: z2.number().min(0).max(1).describe("Green component (0-1)"),
-    b: z2.number().min(0).max(1).describe("Blue component (0-1)"),
-    a: z2.number().min(0).max(1).optional().describe("Alpha component (0-1)"),
-    weight: z2.number().positive().optional().describe("Stroke weight")
+    nodeId: z4.string().describe("The ID of the node to modify"),
+    r: z4.number().min(0).max(1).describe("Red component (0-1)"),
+    g: z4.number().min(0).max(1).describe("Green component (0-1)"),
+    b: z4.number().min(0).max(1).describe("Blue component (0-1)"),
+    a: z4.number().min(0).max(1).optional().describe("Alpha component (0-1)"),
+    weight: z4.number().positive().optional().describe("Stroke weight")
   },
   async ({ nodeId, r, g, b, a, weight }) => {
     try {
@@ -1086,9 +1355,9 @@ server.tool(
   "move_node",
   "Move a node to a new position in Figma",
   {
-    nodeId: z2.string().describe("The ID of the node to move"),
-    x: z2.number().describe("New X position"),
-    y: z2.number().describe("New Y position")
+    nodeId: z4.string().describe("The ID of the node to move"),
+    x: z4.number().describe("New X position"),
+    y: z4.number().describe("New Y position")
   },
   async ({ nodeId, x, y }) => {
     try {
@@ -1118,9 +1387,9 @@ server.tool(
   "clone_node",
   "Clone an existing node in Figma",
   {
-    nodeId: z2.string().describe("The ID of the node to clone"),
-    x: z2.number().optional().describe("New X position for the clone"),
-    y: z2.number().optional().describe("New Y position for the clone")
+    nodeId: z4.string().describe("The ID of the node to clone"),
+    x: z4.number().optional().describe("New X position for the clone"),
+    y: z4.number().optional().describe("New Y position for the clone")
   },
   async ({ nodeId, x, y }) => {
     try {
@@ -1150,9 +1419,9 @@ server.tool(
   "resize_node",
   "Resize a node in Figma",
   {
-    nodeId: z2.string().describe("The ID of the node to resize"),
-    width: z2.number().positive().describe("New width"),
-    height: z2.number().positive().describe("New height")
+    nodeId: z4.string().describe("The ID of the node to resize"),
+    width: z4.number().positive().describe("New width"),
+    height: z4.number().positive().describe("New height")
   },
   async ({ nodeId, width, height }) => {
     try {
@@ -1186,7 +1455,7 @@ server.tool(
   "delete_node",
   "Delete a node from Figma",
   {
-    nodeId: z2.string().describe("The ID of the node to delete")
+    nodeId: z4.string().describe("The ID of the node to delete")
   },
   async ({ nodeId }) => {
     try {
@@ -1215,7 +1484,7 @@ server.tool(
   "delete_multiple_nodes",
   "Delete multiple nodes from Figma at once",
   {
-    nodeIds: z2.array(z2.string()).describe("Array of node IDs to delete")
+    nodeIds: z4.array(z4.string()).describe("Array of node IDs to delete")
   },
   async ({ nodeIds }) => {
     try {
@@ -1244,9 +1513,9 @@ server.tool(
   "export_node_as_image",
   "Export a node as an image from Figma",
   {
-    nodeId: z2.string().describe("The ID of the node to export"),
-    format: z2.enum(["PNG", "JPG", "SVG", "PDF"]).optional().describe("Export format"),
-    scale: z2.number().positive().optional().describe("Export scale")
+    nodeId: z4.string().describe("The ID of the node to export"),
+    format: z4.enum(["PNG", "JPG", "SVG", "PDF"]).optional().describe("Export format"),
+    scale: z4.number().positive().optional().describe("Export scale")
   },
   async ({ nodeId, format, scale }) => {
     try {
@@ -1281,8 +1550,8 @@ server.tool(
   "set_text_content",
   "Set the text content of an existing text node in Figma",
   {
-    nodeId: z2.string().describe("The ID of the text node to modify"),
-    text: z2.string().describe("New text content")
+    nodeId: z4.string().describe("The ID of the text node to modify"),
+    text: z4.string().describe("New text content")
   },
   async ({ nodeId, text }) => {
     try {
@@ -1369,8 +1638,8 @@ server.tool(
   "get_annotations",
   "Get all annotations in the current document or specific node",
   {
-    nodeId: z2.string().describe("node ID to get annotations for specific node"),
-    includeCategories: z2.boolean().optional().default(true).describe("Whether to include category information")
+    nodeId: z4.string().describe("node ID to get annotations for specific node"),
+    includeCategories: z4.boolean().optional().default(true).describe("Whether to include category information")
   },
   async ({ nodeId, includeCategories }) => {
     try {
@@ -1402,12 +1671,12 @@ server.tool(
   "set_annotation",
   "Create or update an annotation",
   {
-    nodeId: z2.string().describe("The ID of the node to annotate"),
-    annotationId: z2.string().optional().describe("The ID of the annotation to update (if updating existing annotation)"),
-    labelMarkdown: z2.string().describe("The annotation text in markdown format"),
-    categoryId: z2.string().optional().describe("The ID of the annotation category"),
-    properties: z2.array(z2.object({
-      type: z2.string()
+    nodeId: z4.string().describe("The ID of the node to annotate"),
+    annotationId: z4.string().optional().describe("The ID of the annotation to update (if updating existing annotation)"),
+    labelMarkdown: z4.string().describe("The annotation text in markdown format"),
+    categoryId: z4.string().optional().describe("The ID of the annotation category"),
+    properties: z4.array(z4.object({
+      type: z4.string()
     })).optional().describe("Additional properties for the annotation")
   },
   async ({ nodeId, annotationId, labelMarkdown, categoryId, properties }) => {
@@ -1443,15 +1712,15 @@ server.tool(
   "set_multiple_annotations",
   "Set multiple annotations parallelly in a node",
   {
-    nodeId: z2.string().describe("The ID of the node containing the elements to annotate"),
-    annotations: z2.array(
-      z2.object({
-        nodeId: z2.string().describe("The ID of the node to annotate"),
-        labelMarkdown: z2.string().describe("The annotation text in markdown format"),
-        categoryId: z2.string().optional().describe("The ID of the annotation category"),
-        annotationId: z2.string().optional().describe("The ID of the annotation to update (if updating existing annotation)"),
-        properties: z2.array(z2.object({
-          type: z2.string()
+    nodeId: z4.string().describe("The ID of the node containing the elements to annotate"),
+    annotations: z4.array(
+      z4.object({
+        nodeId: z4.string().describe("The ID of the node to annotate"),
+        labelMarkdown: z4.string().describe("The annotation text in markdown format"),
+        categoryId: z4.string().optional().describe("The ID of the annotation category"),
+        annotationId: z4.string().optional().describe("The ID of the annotation to update (if updating existing annotation)"),
+        properties: z4.array(z4.object({
+          type: z4.string()
         })).optional().describe("Additional properties for the annotation")
       })
     ).describe("Array of annotations to apply")
@@ -1522,12 +1791,12 @@ server.tool(
   "create_component_instance",
   "Create an instance of a component in Figma. For LOCAL components (from get_local_components), use componentId with the id field; a component set ID starts from its default variant. For published LIBRARY components, use componentKey with the publishedKey field. Optional properties set variants and component properties at creation.",
   {
-    componentId: z2.string().optional().describe("ID of a local component or component set (use the id or componentSetId field from get_local_components result). Use this for unpublished/local components."),
-    componentKey: z2.string().optional().describe("Key of a published library component to instantiate (use the publishedKey field from get_local_components result). Only works for published components."),
-    x: z2.number().describe("X position"),
-    y: z2.number().describe("Y position"),
-    parentId: z2.string().optional().describe("Optional parent node ID to place the instance into"),
-    properties: z2.record(z2.union([z2.string(), z2.boolean()])).optional().describe('Variant and component properties by name, e.g. { "State": "Hover", "Label": "Buy now", "Show icon": false }; INSTANCE_SWAP values are component IDs')
+    componentId: z4.string().optional().describe("ID of a local component or component set (use the id or componentSetId field from get_local_components result). Use this for unpublished/local components."),
+    componentKey: z4.string().optional().describe("Key of a published library component to instantiate (use the publishedKey field from get_local_components result). Only works for published components."),
+    x: z4.number().describe("X position"),
+    y: z4.number().describe("Y position"),
+    parentId: z4.string().optional().describe("Optional parent node ID to place the instance into"),
+    properties: z4.record(z4.union([z4.string(), z4.boolean()])).optional().describe('Variant and component properties by name, e.g. { "State": "Hover", "Label": "Buy now", "Show icon": false }; INSTANCE_SWAP values are component IDs')
   },
   async ({ componentId, componentKey, x, y, parentId, properties }) => {
     try {
@@ -1564,7 +1833,7 @@ server.tool(
   "get_instance_overrides",
   "Get all override properties from a selected component instance. These overrides can be applied to other instances, which will swap them to match the source component.",
   {
-    nodeId: z2.string().optional().describe("Optional ID of the component instance to get overrides from. If not provided, currently selected instance will be used.")
+    nodeId: z4.string().optional().describe("Optional ID of the component instance to get overrides from. If not provided, currently selected instance will be used.")
   },
   async ({ nodeId }) => {
     try {
@@ -1596,8 +1865,8 @@ server.tool(
   "set_instance_overrides",
   "Apply previously copied overrides to selected component instances. Target instances will be swapped to the source component and all copied override properties will be applied.",
   {
-    sourceInstanceId: z2.string().describe("ID of the source component instance"),
-    targetNodeIds: z2.array(z2.string()).describe("Array of target instance IDs. Currently selected instances will be used.")
+    sourceInstanceId: z4.string().describe("ID of the source component instance"),
+    targetNodeIds: z4.array(z4.string()).describe("Array of target instance IDs. Currently selected instances will be used.")
   },
   async ({ sourceInstanceId, targetNodeIds }) => {
     try {
@@ -1642,9 +1911,9 @@ server.tool(
   "set_corner_radius",
   "Set the corner radius of a node in Figma",
   {
-    nodeId: z2.string().describe("The ID of the node to modify"),
-    radius: z2.number().min(0).describe("Corner radius value"),
-    corners: z2.array(z2.boolean()).length(4).optional().describe(
+    nodeId: z4.string().describe("The ID of the node to modify"),
+    radius: z4.number().min(0).describe("Corner radius value"),
+    corners: z4.array(z4.boolean()).length(4).optional().describe(
       "Optional array of 4 booleans to specify which corners to round [topLeft, topRight, bottomRight, bottomLeft]"
     )
   },
@@ -1789,7 +2058,7 @@ server.tool(
   "scan_text_nodes",
   "Scan all text nodes in the selected Figma node",
   {
-    nodeId: z2.string().describe("ID of the node to scan")
+    nodeId: z4.string().describe("ID of the node to scan")
   },
   async ({ nodeId }) => {
     try {
@@ -1850,8 +2119,8 @@ server.tool(
   "scan_nodes_by_types",
   "Scan for child nodes with specific types in the selected Figma node",
   {
-    nodeId: z2.string().describe("ID of the node to scan"),
-    types: z2.array(z2.string()).describe("Array of node types to find in the child nodes (e.g. ['COMPONENT', 'FRAME'])")
+    nodeId: z4.string().describe("ID of the node to scan"),
+    types: z4.array(z4.string()).describe("Array of node types to find in the child nodes (e.g. ['COMPONENT', 'FRAME'])")
   },
   async ({ nodeId, types }) => {
     try {
@@ -2037,11 +2306,11 @@ server.tool(
   "set_multiple_text_contents",
   "Set multiple text contents parallelly in a node",
   {
-    nodeId: z2.string().describe("The ID of the node containing the text nodes to replace"),
-    text: z2.array(
-      z2.object({
-        nodeId: z2.string().describe("The ID of the text node"),
-        text: z2.string().describe("The replacement text")
+    nodeId: z4.string().describe("The ID of the node containing the text nodes to replace"),
+    text: z4.array(
+      z4.object({
+        nodeId: z4.string().describe("The ID of the text node"),
+        text: z4.string().describe("The replacement text")
       })
     ).describe("Array of text node IDs and their replacement texts")
   },
@@ -2320,9 +2589,9 @@ server.tool(
   "set_layout_mode",
   "Set the layout mode and wrap behavior of a frame in Figma",
   {
-    nodeId: z2.string().describe("The ID of the frame to modify"),
-    layoutMode: z2.enum(["NONE", "HORIZONTAL", "VERTICAL"]).describe("Layout mode for the frame"),
-    layoutWrap: z2.enum(["NO_WRAP", "WRAP"]).optional().describe("Whether the auto-layout frame wraps its children")
+    nodeId: z4.string().describe("The ID of the frame to modify"),
+    layoutMode: z4.enum(["NONE", "HORIZONTAL", "VERTICAL"]).describe("Layout mode for the frame"),
+    layoutWrap: z4.enum(["NO_WRAP", "WRAP"]).optional().describe("Whether the auto-layout frame wraps its children")
   },
   async ({ nodeId, layoutMode, layoutWrap }) => {
     try {
@@ -2356,11 +2625,11 @@ server.tool(
   "set_padding",
   "Set padding values for an auto-layout frame in Figma",
   {
-    nodeId: z2.string().describe("The ID of the frame to modify"),
-    paddingTop: z2.number().optional().describe("Top padding value"),
-    paddingRight: z2.number().optional().describe("Right padding value"),
-    paddingBottom: z2.number().optional().describe("Bottom padding value"),
-    paddingLeft: z2.number().optional().describe("Left padding value")
+    nodeId: z4.string().describe("The ID of the frame to modify"),
+    paddingTop: z4.number().optional().describe("Top padding value"),
+    paddingRight: z4.number().optional().describe("Right padding value"),
+    paddingBottom: z4.number().optional().describe("Bottom padding value"),
+    paddingLeft: z4.number().optional().describe("Left padding value")
   },
   async ({ nodeId, paddingTop, paddingRight, paddingBottom, paddingLeft }) => {
     try {
@@ -2402,9 +2671,9 @@ server.tool(
   "set_axis_align",
   "Set primary and counter axis alignment for an auto-layout frame in Figma",
   {
-    nodeId: z2.string().describe("The ID of the frame to modify"),
-    primaryAxisAlignItems: z2.enum(["MIN", "MAX", "CENTER", "SPACE_BETWEEN"]).optional().describe("Primary axis alignment (MIN/MAX = left/right in horizontal, top/bottom in vertical). Note: When set to SPACE_BETWEEN, itemSpacing will be ignored as children will be evenly spaced."),
-    counterAxisAlignItems: z2.enum(["MIN", "MAX", "CENTER", "BASELINE"]).optional().describe("Counter axis alignment (MIN/MAX = top/bottom in horizontal, left/right in vertical)")
+    nodeId: z4.string().describe("The ID of the frame to modify"),
+    primaryAxisAlignItems: z4.enum(["MIN", "MAX", "CENTER", "SPACE_BETWEEN"]).optional().describe("Primary axis alignment (MIN/MAX = left/right in horizontal, top/bottom in vertical). Note: When set to SPACE_BETWEEN, itemSpacing will be ignored as children will be evenly spaced."),
+    counterAxisAlignItems: z4.enum(["MIN", "MAX", "CENTER", "BASELINE"]).optional().describe("Counter axis alignment (MIN/MAX = top/bottom in horizontal, left/right in vertical)")
   },
   async ({ nodeId, primaryAxisAlignItems, counterAxisAlignItems }) => {
     try {
@@ -2442,9 +2711,9 @@ server.tool(
   "set_layout_sizing",
   "Set horizontal and vertical sizing modes for an auto-layout frame in Figma",
   {
-    nodeId: z2.string().describe("The ID of the frame to modify"),
-    layoutSizingHorizontal: z2.enum(["FIXED", "HUG", "FILL"]).optional().describe("Horizontal sizing mode (HUG for frames/text only, FILL for auto-layout children only)"),
-    layoutSizingVertical: z2.enum(["FIXED", "HUG", "FILL"]).optional().describe("Vertical sizing mode (HUG for frames/text only, FILL for auto-layout children only)")
+    nodeId: z4.string().describe("The ID of the frame to modify"),
+    layoutSizingHorizontal: z4.enum(["FIXED", "HUG", "FILL"]).optional().describe("Horizontal sizing mode (HUG for frames/text only, FILL for auto-layout children only)"),
+    layoutSizingVertical: z4.enum(["FIXED", "HUG", "FILL"]).optional().describe("Vertical sizing mode (HUG for frames/text only, FILL for auto-layout children only)")
   },
   async ({ nodeId, layoutSizingHorizontal, layoutSizingVertical }) => {
     try {
@@ -2482,9 +2751,9 @@ server.tool(
   "set_item_spacing",
   "Set distance between children in an auto-layout frame",
   {
-    nodeId: z2.string().describe("The ID of the frame to modify"),
-    itemSpacing: z2.number().optional().describe("Distance between children. Note: This value will be ignored if primaryAxisAlignItems is set to SPACE_BETWEEN."),
-    counterAxisSpacing: z2.number().optional().describe("Distance between wrapped rows/columns. Only works when layoutWrap is set to WRAP.")
+    nodeId: z4.string().describe("The ID of the frame to modify"),
+    itemSpacing: z4.number().optional().describe("Distance between children. Note: This value will be ignored if primaryAxisAlignItems is set to SPACE_BETWEEN."),
+    counterAxisSpacing: z4.number().optional().describe("Distance between wrapped rows/columns. Only works when layoutWrap is set to WRAP.")
   },
   async ({ nodeId, itemSpacing, counterAxisSpacing }) => {
     try {
@@ -2520,7 +2789,7 @@ server.tool(
   "get_reactions",
   "Get Figma Prototyping Reactions from multiple nodes. CRITICAL: The output MUST be processed using the 'reaction_to_connector_strategy' prompt IMMEDIATELY to generate parameters for connector lines via the 'create_connections' tool.",
   {
-    nodeIds: z2.array(z2.string()).describe("Array of node IDs to get reactions from")
+    nodeIds: z4.array(z4.string()).describe("Array of node IDs to get reactions from")
   },
   async ({ nodeIds }) => {
     try {
@@ -2557,7 +2826,7 @@ server.tool(
   "set_default_connector",
   "Set a copied connector node as the default connector",
   {
-    connectorId: z2.string().optional().describe("The ID of the connector node to set as default")
+    connectorId: z4.string().optional().describe("The ID of the connector node to set as default")
   },
   async ({ connectorId }) => {
     try {
@@ -2588,10 +2857,10 @@ server.tool(
   "create_connections",
   "Create connections between nodes using the default connector style",
   {
-    connections: z2.array(z2.object({
-      startNodeId: z2.string().describe("ID of the starting node"),
-      endNodeId: z2.string().describe("ID of the ending node"),
-      text: z2.string().optional().describe("Optional text to display on the connector")
+    connections: z4.array(z4.object({
+      startNodeId: z4.string().describe("ID of the starting node"),
+      endNodeId: z4.string().describe("ID of the ending node"),
+      text: z4.string().optional().describe("Optional text to display on the connector")
     })).describe("Array of node connections to create")
   },
   async ({ connections }) => {
@@ -2633,7 +2902,7 @@ server.tool(
   "set_focus",
   "Set focus on a specific node in Figma by selecting it and scrolling viewport to it",
   {
-    nodeId: z2.string().describe("The ID of the node to focus on")
+    nodeId: z4.string().describe("The ID of the node to focus on")
   },
   async ({ nodeId }) => {
     try {
@@ -2663,7 +2932,7 @@ server.tool(
   "set_selections",
   "Set selection to multiple nodes in Figma and scroll viewport to show them",
   {
-    nodeIds: z2.array(z2.string()).describe("Array of node IDs to select")
+    nodeIds: z4.array(z4.string()).describe("Array of node IDs to select")
   },
   async ({ nodeIds }) => {
     try {
@@ -2782,6 +3051,11 @@ function connectToFigma(port = 3055) {
   ws.on("open", () => {
     logger.info("Connected to Figma socket server");
     currentChannel = null;
+    if (lastJoinedChannel) {
+      joinChannel(lastJoinedChannel).catch((error) => {
+        logger.warn(`Could not rejoin channel ${lastJoinedChannel}: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }
   });
   ws.on("message", (data) => {
     try {
@@ -2821,6 +3095,9 @@ function connectToFigma(port = 3055) {
           request.resolve(myResponse.result);
         }
         pendingRequests.delete(myResponse.id);
+      } else if (myResponse && myResponse.type === COMMAND_CATALOG_MESSAGE_TYPE && // The relay never removes a socket from channels it left, so announcements from old channels are ignored.
+      json.channel === currentChannel) {
+        applyCommandCatalog(myResponse.commands, "plugin announcement");
       } else {
         logger.info(`Received broadcast message: ${JSON.stringify(myResponse)}`);
       }
@@ -2850,11 +3127,33 @@ async function joinChannel(channelName) {
   try {
     await sendCommandToFigma("join", { channel: channelName });
     currentChannel = channelName;
+    lastJoinedChannel = channelName;
     logger.info(`Joined channel: ${channelName}`);
+    void refreshCommandCatalog();
   } catch (error) {
     logger.error(`Failed to join channel: ${error instanceof Error ? error.message : String(error)}`);
     throw error;
   }
+}
+async function refreshCommandCatalog() {
+  try {
+    const answer = await sendCommandToFigma(DESCRIBE_COMMANDS_COMMAND, {}, 1e4);
+    const commands = answer && typeof answer === "object" && "commands" in answer ? answer.commands : void 0;
+    applyCommandCatalog(commands, DESCRIBE_COMMANDS_COMMAND);
+  } catch (error) {
+    logger.info(`Plugin catalog unavailable: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+function applyCommandCatalog(commands, source) {
+  const parsedCatalog = parseCommandCatalog(commands);
+  if (parsedCatalog.ok === false) {
+    logger.warn(`Ignoring command catalog from ${source}: ${parsedCatalog.error.message}`);
+    return;
+  }
+  const { added, updated, removed, skipped } = catalogToolRegistry.applyCatalog(parsedCatalog.value);
+  logger.info(
+    `Command catalog from ${source}: ${parsedCatalog.value.length} commands, added [${added.join(", ")}], updated [${updated.join(", ")}], removed [${removed.join(", ")}], skipped [${skipped.join(", ")}]`
+  );
 }
 function sendCommandToFigma(command, params = {}, timeoutMs = 3e4) {
   return new Promise((resolve, reject) => {
@@ -2905,17 +3204,17 @@ server.tool(
   "set_image_fill",
   "Fill a node in Figma with an image from a local file path, a URL, or base64 data (replaces the node's existing fills)",
   {
-    nodeId: z2.string().describe("The ID of the node to fill"),
-    imagePath: z2.string().optional().describe(
+    nodeId: z4.string().describe("The ID of the node to fill"),
+    imagePath: z4.string().optional().describe(
       "Absolute path to a local image file, read by the MCP server (preferred: keeps image bytes out of the model context)"
     ),
-    imageUrl: z2.string().optional().describe(
+    imageUrl: z4.string().optional().describe(
       "Image URL, fetched by the MCP server (the Figma plugin cannot fetch arbitrary domains itself)"
     ),
-    imageBase64: z2.string().optional().describe(
+    imageBase64: z4.string().optional().describe(
       "Base64-encoded image data, with or without a data: URI prefix (only when the image exists nowhere else)"
     ),
-    scaleMode: z2.enum(["FILL", "FIT", "CROP", "TILE"]).optional().describe("How the image fills the node (default: FILL)")
+    scaleMode: z4.enum(["FILL", "FIT", "CROP", "TILE"]).optional().describe("How the image fills the node (default: FILL)")
   },
   async ({ nodeId, imagePath, imageUrl, imageBase64, scaleMode }) => {
     try {
@@ -2973,8 +3272,8 @@ server.tool(
   "rename_node",
   "Rename a node in Figma",
   {
-    nodeId: z2.string().describe("The ID of the node to rename"),
-    name: z2.string().describe("The new name for the node")
+    nodeId: z4.string().describe("The ID of the node to rename"),
+    name: z4.string().describe("The new name for the node")
   },
   async ({ nodeId, name }) => {
     try {
@@ -3004,11 +3303,11 @@ server.tool(
   "create_section",
   "Create a section in Figma to group related content on the canvas",
   {
-    x: z2.number().describe("X position"),
-    y: z2.number().describe("Y position"),
-    width: z2.number().describe("Width of the section"),
-    height: z2.number().describe("Height of the section"),
-    name: z2.string().optional().describe("Optional name for the section")
+    x: z4.number().describe("X position"),
+    y: z4.number().describe("Y position"),
+    width: z4.number().describe("Width of the section"),
+    height: z4.number().describe("Height of the section"),
+    name: z4.string().optional().describe("Optional name for the section")
   },
   async ({ x, y, width, height, name }) => {
     try {
@@ -3044,11 +3343,11 @@ server.tool(
   "set_parent",
   "Move a node into a new parent node (e.g. a section, frame or group). Preserves the node's absolute position unless x/y are provided",
   {
-    nodeId: z2.string().describe("The ID of the node to move"),
-    parentId: z2.string().describe("The ID of the new parent node (must support children, e.g. a section, frame or group)"),
-    x: z2.number().optional().describe("Optional X position relative to the new parent"),
-    y: z2.number().optional().describe("Optional Y position relative to the new parent"),
-    index: z2.number().optional().describe("Optional child index to insert at (default: appended as last child)")
+    nodeId: z4.string().describe("The ID of the node to move"),
+    parentId: z4.string().describe("The ID of the new parent node (must support children, e.g. a section, frame or group)"),
+    x: z4.number().optional().describe("Optional X position relative to the new parent"),
+    y: z4.number().optional().describe("Optional Y position relative to the new parent"),
+    index: z4.number().optional().describe("Optional child index to insert at (default: appended as last child)")
   },
   async ({ nodeId, parentId, x, y, index }) => {
     try {
@@ -3084,7 +3383,7 @@ server.tool(
   "join_channel",
   "Join a specific channel to communicate with Figma",
   {
-    channel: z2.string().describe("The name of the channel to join").default("")
+    channel: z4.string().describe("The name of the channel to join").default("")
   },
   async ({ channel }) => {
     try {
@@ -3123,7 +3422,7 @@ server.tool(
     }
   }
 );
-registerExtendedTools(server, sendCommandToFigma);
+var catalogToolRegistry = registerExtendedTools(server, sendCommandToFigma);
 async function main() {
   try {
     connectToFigma();

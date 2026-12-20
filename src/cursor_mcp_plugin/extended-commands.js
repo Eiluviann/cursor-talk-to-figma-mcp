@@ -6,6 +6,7 @@
 // ---------------------------------------------------------------------------
 
 const EXTENDED_COMMAND_HANDLERS = {
+  describe_commands: describeCommands,
   create_ellipse: createEllipse,
   create_polygon: createPolygon,
   create_star: createStar,
@@ -1069,4 +1070,53 @@ function toSerializable(value) {
       return item;
     })
   );
+}
+
+// COMMAND_CATALOG is prepended to the bundle by scripts/build-plugin.ts, generated
+// from the server's tool definitions, so the server can register tools the plugin
+// gained after the server started.
+function describeCommands() {
+  return { commands: typeof COMMAND_CATALOG === "undefined" ? [] : COMMAND_CATALOG };
+}
+
+// The channel is kept per user and per file: clientStorage is per user, and a
+// random key in the file's plugin data tells files apart. Reruns, including hot
+// reloads, then rejoin the channel the MCP server is already in.
+const CHANNEL_FILE_KEY = "channelFileKey";
+
+async function getSavedChannel() {
+  try {
+    const savedChannel = await figma.clientStorage.getAsync(getChannelStorageKey());
+    return typeof savedChannel === "string" && savedChannel ? savedChannel : null;
+  } catch (error) {
+    console.error("Could not read the saved channel:", error);
+    return null;
+  }
+}
+
+async function saveChannel(channel) {
+  if (typeof channel !== "string" || !channel) return;
+  try {
+    await figma.clientStorage.setAsync(getChannelStorageKey(), channel);
+  } catch (error) {
+    console.error("Could not save the channel:", error);
+  }
+}
+
+function getChannelStorageKey() {
+  return "channel:" + getChannelFileKey();
+}
+
+function getChannelFileKey() {
+  try {
+    let fileKey = figma.root.getPluginData(CHANNEL_FILE_KEY);
+    if (!fileKey) {
+      fileKey = Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+      figma.root.setPluginData(CHANNEL_FILE_KEY, fileKey);
+    }
+    return fileKey;
+  } catch {
+    // Plugin data cannot be written in some read-only contexts; share one channel there.
+    return "default";
+  }
 }

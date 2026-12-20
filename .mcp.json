@@ -1,9 +1,9 @@
 {
   "mcpServers": {
     "TalkToFigma": {
-      "command": "bunx",
+      "command": "node",
       "args": [
-        "cursor-talk-to-figma-mcp@latest"
+        "dist/server.js"
       ]
     }
   }

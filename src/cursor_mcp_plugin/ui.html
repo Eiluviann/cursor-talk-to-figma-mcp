@@ -388,6 +388,15 @@
         serverPort: 3055,
         pendingRequests: new Map(),
         channel: null,
+        // Set by the plugin on auto-connect: the channel to rejoin and the command catalog to announce.
+        savedChannel: null,
+        commandCatalog: null,
+        // Tells this plugin instance apart from others that join the same channel.
+        instanceId: Math.random().toString(36).slice(2, 12),
+        joinedAt: 0,
+        // True between Connect and Disconnect: a dropped relay connection is then retried.
+        shouldReconnect: false,
+        reconnectTimer: null,
         commandTracking: new Map(),
       };
 
@@ -523,13 +532,21 @@
           }
 
           state.serverPort = port;
+          state.shouldReconnect = true;
           const wsUrl = `ws://localhost:${port}`;
 
           state.socket = new WebSocket(wsUrl);
 
           state.socket.onopen = () => {
-            // Generate random channel name
-            const channelName = generateChannelName();
+            // Rejoin the saved channel so the MCP server keeps working across plugin reruns
+            const channelName = state.savedChannel || generateChannelName();
+            if (!state.savedChannel) {
+              state.savedChannel = channelName;
+              parent.postMessage(
+                { pluginMessage: { type: "save-channel", channel: channelName } },
+                "*"
+              );
+            }
             console.log("Joining channel:", channelName);
             state.channel = channelName;
 
@@ -561,6 +578,10 @@
                     channel: channelName,
                   });
 
+                  state.joinedAt = Date.now();
+                  announcePluginPresence("plugin_hello");
+                  announceCommandCatalog();
+
                   // Notify the plugin code
                   parent.postMessage(
                     {
@@ -578,6 +599,7 @@
                 state.socket.close();
               }
 
+              if (handlePluginPresence(data)) return;
               handleSocketMessage(data);
             } catch (error) {
               console.error("Error parsing message:", error);
@@ -588,6 +610,7 @@
             state.connected = false;
             state.socket = null;
             updateConnectionStatus(false, "Disconnected from server");
+            scheduleReconnect();
           };
 
           state.socket.onerror = (error) => {
@@ -605,8 +628,82 @@
         }
       }
 
+      function announcePluginPresence(type) {
+        if (!state.socket || !state.channel) return;
+        state.socket.send(
+          JSON.stringify({
+            type: "message",
+            channel: state.channel,
+            message: { type, instanceId: state.instanceId, joinedAt: state.joinedAt },
+          })
+        );
+      }
+
+      // A saved channel can be shared by two running instances (a duplicated file, one file
+      // in two windows, or an old instance still closing during a hot reload); both would then
+      // run every command. The newest instance keeps the channel, so the MCP server follows
+      // the plugin opened last, and the older one moves to a temporary channel it does not save.
+      function handlePluginPresence(data) {
+        const message = data && data.message;
+        if (!message || typeof message !== "object") return false;
+        if (message.type !== "plugin_hello" && message.type !== "plugin_present") return false;
+        if (message.instanceId === state.instanceId) return true;
+        if (isOlderThan(message)) {
+          moveToTemporaryChannel();
+        } else if (message.type === "plugin_hello") {
+          announcePluginPresence("plugin_present");
+        }
+        return true;
+      }
+
+      function isOlderThan(other) {
+        const otherJoinedAt = Number(other.joinedAt) || 0;
+        if (state.joinedAt !== otherJoinedAt) return state.joinedAt < otherJoinedAt;
+        return state.instanceId < String(other.instanceId);
+      }
+
+      function moveToTemporaryChannel() {
+        state.savedChannel = generateChannelName();
+        // Closing first lets onclose reset the UI; the reconnect then joins the new channel.
+        const port = state.serverPort;
+        const socket = state.socket;
+        if (socket) {
+          socket.onclose = null;
+          socket.close();
+        }
+        state.socket = null;
+        state.connected = false;
+        updateConnectionStatus(false, "A newer plugin window took this channel, moving to a new one...");
+        connectToServer(port);
+      }
+
+      // Tell the MCP server which commands this plugin build has, so it can add new tools without a restart
+      function announceCommandCatalog() {
+        if (!state.commandCatalog || !state.commandCatalog.length) return;
+        if (!state.socket || !state.channel) return;
+        state.socket.send(
+          JSON.stringify({
+            type: "message",
+            channel: state.channel,
+            message: { type: "command_catalog", commands: state.commandCatalog },
+          })
+        );
+      }
+
       // Disconnect from websocket server
+      // Retries every 2 seconds, so restarting the relay does not mean rerunning the plugin.
+      function scheduleReconnect() {
+        if (!state.shouldReconnect || state.reconnectTimer) return;
+        state.reconnectTimer = setTimeout(() => {
+          state.reconnectTimer = null;
+          if (state.shouldReconnect && !state.socket) connectToServer(state.serverPort);
+        }, 2000);
+      }
+
       function disconnectFromServer() {
+        state.shouldReconnect = false;
+        clearTimeout(state.reconnectTimer);
+        state.reconnectTimer = null;
         if (state.socket) {
           state.socket.close();
           state.socket = null;
@@ -880,7 +977,10 @@
             updateConnectionStatus(message.connected, message.message);
             break;
           case "auto-connect":
-            connectButton.click();
+            state.savedChannel = message.channel || null;
+            state.commandCatalog = message.commands || null;
+            // Connect is a toggle; a late auto-connect must not disconnect a manual connection.
+            if (!state.connected && !state.socket) connectButton.click();
             break;
           case "auto-disconnect":
             connectButton.click();

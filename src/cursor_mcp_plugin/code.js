@@ -87,6 +87,9 @@ figma.ui.onmessage = async (msg) => {
     case "close-plugin":
       figma.closePlugin();
       break;
+    case "save-channel":
+      await saveChannel(msg.channel);
+      break;
     case "execute-command":
       // Execute commands received from UI (which gets them from WebSocket)
       try {
@@ -109,8 +112,12 @@ figma.ui.onmessage = async (msg) => {
 };
 
 // Listen for plugin commands from menu
-figma.on("run", ({ command }) => {
-  figma.ui.postMessage({ type: "auto-connect" });
+figma.on("run", async ({ command }) => {
+  figma.ui.postMessage({
+    type: "auto-connect",
+    channel: await getSavedChannel(),
+    commands: describeCommands().commands,
+  });
 });
 
 // Update plugin settings

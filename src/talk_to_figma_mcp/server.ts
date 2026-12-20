@@ -7,6 +7,11 @@ import WebSocket from "ws";
 import { v4 as uuidv4 } from "uuid";
 import { readFile } from "fs/promises";
 import { registerExtendedTools, type ExtendedFigmaCommand } from "./extended-tools.js";
+import {
+  COMMAND_CATALOG_MESSAGE_TYPE,
+  DESCRIBE_COMMANDS_COMMAND,
+  parseCommandCatalog,
+} from "./command-catalog.js";
 
 // Define TypeScript interfaces for Figma responses
 interface FigmaResponse {
@@ -74,6 +79,8 @@ const pendingRequests = new Map<string, {
 
 // Track which channel each client is in
 let currentChannel: string | null = null;
+// Rejoined after the relay connection drops, so a plugin that keeps its channel reconnects without join_channel.
+let lastJoinedChannel: string | null = null;
 
 // Create MCP server
 const server = new McpServer({
@@ -2880,6 +2887,11 @@ function connectToFigma(port: number = 3055) {
     logger.info('Connected to Figma socket server');
     // Reset channel on new connection
     currentChannel = null;
+    if (lastJoinedChannel) {
+      joinChannel(lastJoinedChannel).catch((error) => {
+        logger.warn(`Could not rejoin channel ${lastJoinedChannel}: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }
   });
 
   ws.on("message", (data: any) => {
@@ -2956,6 +2968,13 @@ function connectToFigma(port: number = 3055) {
         }
 
         pendingRequests.delete(myResponse.id);
+      } else if (
+        myResponse &&
+        myResponse.type === COMMAND_CATALOG_MESSAGE_TYPE &&
+        // The relay never removes a socket from channels it left, so announcements from old channels are ignored.
+        json.channel === currentChannel
+      ) {
+        applyCommandCatalog(myResponse.commands, "plugin announcement");
       } else {
         // Handle broadcast messages or events
         logger.info(`Received broadcast message: ${JSON.stringify(myResponse)}`);
@@ -2995,16 +3014,45 @@ async function joinChannel(channelName: string): Promise<void> {
   try {
     await sendCommandToFigma("join", { channel: channelName });
     currentChannel = channelName;
+    lastJoinedChannel = channelName;
     logger.info(`Joined channel: ${channelName}`);
+    // The plugin may have joined first and announced its catalog before we were listening.
+    void refreshCommandCatalog();
   } catch (error) {
     logger.error(`Failed to join channel: ${error instanceof Error ? error.message : String(error)}`);
     throw error;
   }
 }
 
+// Ask the plugin for its command catalog; plugins without one answer "Unknown command".
+async function refreshCommandCatalog(): Promise<void> {
+  try {
+    const answer = await sendCommandToFigma(DESCRIBE_COMMANDS_COMMAND, {}, 10000);
+    const commands = answer && typeof answer === "object" && "commands" in answer ? answer.commands : undefined;
+    applyCommandCatalog(commands, DESCRIBE_COMMANDS_COMMAND);
+  } catch (error) {
+    logger.info(`Plugin catalog unavailable: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+function applyCommandCatalog(commands: unknown, source: string): void {
+  const parsedCatalog = parseCommandCatalog(commands);
+  if (parsedCatalog.ok === false) {
+    logger.warn(`Ignoring command catalog from ${source}: ${parsedCatalog.error.message}`);
+    return;
+  }
+  const { added, updated, removed, skipped } = catalogToolRegistry.applyCatalog(parsedCatalog.value);
+  logger.info(
+    `Command catalog from ${source}: ${parsedCatalog.value.length} commands, ` +
+      `added [${added.join(", ")}], updated [${updated.join(", ")}], removed [${removed.join(", ")}], ` +
+      `skipped [${skipped.join(", ")}]`
+  );
+}
+
 // Function to send commands to Figma
 function sendCommandToFigma(
-  command: FigmaCommand,
+  // Commands from the plugin's catalog are only known at runtime, hence the open string.
+  command: FigmaCommand | (string & {}),
   params: unknown = {},
   timeoutMs: number = 30000
 ): Promise<unknown> {
@@ -3337,7 +3385,7 @@ server.tool(
   }
 );
 
-registerExtendedTools(server, sendCommandToFigma);
+const catalogToolRegistry = registerExtendedTools(server, sendCommandToFigma);
 
 // Start the server
 async function main() {
