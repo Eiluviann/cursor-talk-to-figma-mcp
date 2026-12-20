@@ -83,6 +83,18 @@ figma.ui.onmessage = async (msg) => {
     case "save-pairing-code":
       await savePairingCode(msg.code);
       break;
+    case "load-view-mode":
+      figma.ui.postMessage({ type: "view-mode", mode: await figma.clientStorage.getAsync("viewMode") === "mini" ? "mini" : "full" });
+      break;
+    case "save-view-mode":
+      await figma.clientStorage.setAsync("viewMode", msg.mode === "mini" ? "mini" : "full");
+      break;
+    case "resize-window":
+      figma.ui.resize(
+        Math.min(Math.max(Math.round(Number(msg.width)) || 350, 240), 800),
+        Math.min(Math.max(Math.round(Number(msg.height)) || 600, 120), 1e3)
+      );
+      break;
     case "execute-command":
       try {
         const result = await runOwnedCommand(msg.command, msg.params, msg.owner);

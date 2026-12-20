@@ -306,10 +306,73 @@
         display: flex;
         gap: 8px;
       }
+      .view-switch {
+        position: absolute;
+        top: 8px;
+        right: 8px;
+        display: flex;
+        border: 1px solid #444444;
+        border-radius: 4px;
+        overflow: hidden;
+        z-index: 1;
+      }
+      .view-option {
+        background: transparent;
+        color: #999999;
+        border: none;
+        border-radius: 0;
+        margin: 0;
+        padding: 2px 8px;
+        font-size: 11px;
+        cursor: pointer;
+      }
+      .view-option.active {
+        background: #444444;
+        color: #ffffff;
+      }
+      body.mini {
+        padding: 12px;
+      }
+      body.mini .header,
+      body.mini .tabs,
+      body.mini #content-connection,
+      body.mini #content-about,
+      body.mini #ask-requests,
+      body.mini #ask-compose > h2 {
+        display: none;
+      }
+      body.mini #content-ask {
+        display: block;
+      }
+      body.mini .container {
+        height: auto;
+      }
+      body.mini .view-switch {
+        top: 10px;
+        right: 12px;
+      }
+      body.mini #ask-compose,
+      body.mini #ask-pairing {
+        margin-bottom: 0;
+      }
+      /* The switch sits at the end of the first line, so that line leaves room for it. */
+      body.mini #ask-selection,
+      body.mini #ask-offline,
+      body.mini #ask-pairing > :first-child {
+        padding-right: 96px;
+        min-height: 20px;
+      }
+      body.mini #ask-text {
+        min-height: 48px;
+      }
     </style>
   </head>
 
   <body>
+    <div class="view-switch" role="group" aria-label="Window size">
+      <button id="view-full" class="view-option active" aria-pressed="true">Full</button>
+      <button id="view-mini" class="view-option" aria-pressed="false">Mini</button>
+    </div>
     <div class="container">
       <div class="header">
         <div class="header-text">
@@ -420,7 +483,7 @@
             Paste the pairing code that <code>bun socket</code> printed. Only a
             paired panel can send prompts to your Claude sessions.
           </p>
-          <input id="ask-pairing-code" type="password" placeholder="Pairing code" autocomplete="off" />
+          <input id="ask-pairing-code" type="text" placeholder="Pairing code" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" />
           <button id="ask-pair" class="primary" style="width: 100%">Pair</button>
           <div id="ask-pairing-status" class="status disconnected hidden"></div>
         </div>
@@ -1410,6 +1473,52 @@
         state.socket.send(JSON.stringify(message));
         return true;
       }
+    </script>
+    <script>
+      // Full keeps the window size; mini shows only the prompt box and fits the window to it.
+      const FULL_WINDOW_SIZE = { width: 350, height: 600 };
+      const MINI_WINDOW_WIDTH = 350;
+      let viewMode = 'full';
+      let lastMiniHeight = 0;
+
+      function setViewMode(mode, shouldSave) {
+        viewMode = mode === 'mini' ? 'mini' : 'full';
+        document.body.classList.toggle('mini', viewMode === 'mini');
+        for (const option of ['full', 'mini']) {
+          const button = document.getElementById(`view-${option}`);
+          button.classList.toggle('active', option === viewMode);
+          button.setAttribute('aria-pressed', String(option === viewMode));
+        }
+        if (shouldSave) parent.postMessage({ pluginMessage: { type: 'save-view-mode', mode: viewMode } }, '*');
+        lastMiniHeight = 0;
+        fitWindow();
+      }
+
+      function fitWindow() {
+        if (viewMode === 'full') {
+          parent.postMessage({ pluginMessage: { type: 'resize-window', ...FULL_WINDOW_SIZE } }, '*');
+          return;
+        }
+        // Measured from the content, not the container, which stretches to the window and would keep it big.
+        const content = document.getElementById('content-ask');
+        const bottomPadding = parseFloat(getComputedStyle(document.body).paddingBottom);
+        const height = Math.ceil(content.getBoundingClientRect().bottom + window.scrollY + bottomPadding);
+        if (height === lastMiniHeight) return;
+        lastMiniHeight = height;
+        parent.postMessage({ pluginMessage: { type: 'resize-window', width: MINI_WINDOW_WIDTH, height } }, '*');
+      }
+
+      document.getElementById('view-full').addEventListener('click', () => setViewMode('full', true));
+      document.getElementById('view-mini').addEventListener('click', () => setViewMode('mini', true));
+      // Follows the selection list, pairing state and a dragged textarea.
+      new ResizeObserver(() => {
+        if (viewMode === 'mini') fitWindow();
+      }).observe(document.getElementById('content-ask'));
+      window.addEventListener('message', (event) => {
+        const message = event.data && event.data.pluginMessage;
+        if (message && message.type === 'view-mode') setViewMode(message.mode, false);
+      });
+      parent.postMessage({ pluginMessage: { type: 'load-view-mode' } }, '*');
     </script>
   </body>
 </html>
